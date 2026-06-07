@@ -216,6 +216,50 @@ def test_auto_adjust_2_cameras_preserves_training():
     )
 
 
+def test_auto_adjust_depth_reg_unchanged_without_dense_pts():
+    """No dense_pts argument → depth_reg_weight stays at the config default."""
+    from gs_pipeline.trainer.train_mcmc import auto_adjust_config_for_scene, TrainerConfig
+    base = TrainerConfig()
+    cfg = auto_adjust_config_for_scene(base, n_cameras=200)
+    assert cfg.depth_reg_weight == base.depth_reg_weight
+
+
+def test_auto_adjust_depth_reg_boosted_for_sparse_capture():
+    """Sparse overlap (< 5k pts/cam) raises depth reg for geometric stability."""
+    from gs_pipeline.trainer.train_mcmc import auto_adjust_config_for_scene, TrainerConfig
+    base = TrainerConfig()  # depth_reg_weight default 0.001
+    # 200 cameras, 200k pts → 1000 pts/cam (sparse), but n_cameras > 50.
+    cfg = auto_adjust_config_for_scene(base, n_cameras=200, dense_pts=200_000)
+    assert cfg.depth_reg_weight == 0.01
+
+
+def test_auto_adjust_depth_reg_boosted_for_few_cameras():
+    """Few cameras (< 50) raises depth reg even when density is fine."""
+    from gs_pipeline.trainer.train_mcmc import auto_adjust_config_for_scene, TrainerConfig
+    base = TrainerConfig()
+    # 40 cameras, 4M pts → 100k pts/cam (very dense) but n_cameras < 50 wins.
+    cfg = auto_adjust_config_for_scene(base, n_cameras=40, dense_pts=4_000_000)
+    assert cfg.depth_reg_weight == 0.01
+
+
+def test_auto_adjust_depth_reg_disabled_for_very_dense_cloud():
+    """Very dense cloud (> 30k pts/cam) on a real scene drops depth reg to 0."""
+    from gs_pipeline.trainer.train_mcmc import auto_adjust_config_for_scene, TrainerConfig
+    base = TrainerConfig()
+    # 200 cameras, 8M pts → 40k pts/cam, n_cameras >= 50.
+    cfg = auto_adjust_config_for_scene(base, n_cameras=200, dense_pts=8_000_000)
+    assert cfg.depth_reg_weight == 0.0
+
+
+def test_auto_adjust_depth_reg_normal_density_unchanged():
+    """Mid-density capture leaves depth reg at the config default."""
+    from gs_pipeline.trainer.train_mcmc import auto_adjust_config_for_scene, TrainerConfig
+    base = TrainerConfig()
+    # 200 cameras, 2M pts → 10k pts/cam (normal band), n_cameras >= 50.
+    cfg = auto_adjust_config_for_scene(base, n_cameras=200, dense_pts=2_000_000)
+    assert cfg.depth_reg_weight == base.depth_reg_weight
+
+
 # ---------------------------------------------------------------------------
 # Taming 3DGS config
 # ---------------------------------------------------------------------------

@@ -19,6 +19,7 @@ from gs_pipeline.trainer.budget import (
     GPUInfo,
     QUALITY_ITERATIONS,
     QUALITY_TARGET_MULT,
+    scale_iterations_for_scene,
     compute_budget,
     compute_hard_cap_splats,
     compute_image_downscale,
@@ -247,7 +248,10 @@ def test_typical_scene_on_24gb_returns_sane_numbers():
     # 12 * 1.5M dense = 18M; clipped at 0.87 * hard_cap_24gb
     assert b.target_splats == int(b.hard_cap_splats * DEFAULT_TARGET_CAP_RATIO)
     assert any("exceeds VRAM budget" in n for n in b.notes)
-    assert b.iterations == QUALITY_ITERATIONS["Auto"]
+    # Iterations are auto-scaled for scene size + density (80 cams, 1.5M pts).
+    assert b.iterations == scale_iterations_for_scene(
+        QUALITY_ITERATIONS["Auto"], 80, 1_500_000
+    )
     # The chosen (splats, image) combo must actually fit the training estimate.
     from gs_pipeline.trainer.budget import fits_in_vram
     _tw = int(4000 * b.downscale_factor)
@@ -278,6 +282,44 @@ def test_simple_scene_under_full_budget_no_exceed_note():
     assert not any("exceeds VRAM budget" in n for n in b.notes)
 
 
+def test_scale_iterations_reference_scene_is_near_base():
+    """At the reference scale (150 cams, normal density) the factor is ~1.0."""
+    out = scale_iterations_for_scene(40_000, n_cameras=150, dense_pts=150 * 10_000)
+    assert out == 40_000  # sqrt(150/150)=1.0, density mid → 1.0
+
+
+def test_scale_iterations_more_cameras_more_iters():
+    few = scale_iterations_for_scene(40_000, n_cameras=150, dense_pts=150 * 10_000)
+    many = scale_iterations_for_scene(40_000, n_cameras=600, dense_pts=600 * 10_000)
+    assert many > few
+
+
+def test_scale_iterations_sparse_capture_boosted():
+    """Sparse overlap (< 5k pts/cam) adds ~30% relative to normal density."""
+    normal = scale_iterations_for_scene(40_000, n_cameras=150, dense_pts=150 * 10_000)
+    sparse = scale_iterations_for_scene(40_000, n_cameras=150, dense_pts=150 * 1_000)
+    assert sparse > normal
+
+
+def test_scale_iterations_dense_capture_reduced():
+    normal = scale_iterations_for_scene(40_000, n_cameras=150, dense_pts=150 * 10_000)
+    dense = scale_iterations_for_scene(40_000, n_cameras=150, dense_pts=150 * 50_000)
+    assert dense < normal
+
+
+def test_scale_iterations_clamped_both_ends():
+    # Tiny scene clamps at 0.5× base, huge scene clamps at 2.0× base.
+    tiny = scale_iterations_for_scene(40_000, n_cameras=2, dense_pts=2 * 10_000)
+    huge = scale_iterations_for_scene(40_000, n_cameras=100_000, dense_pts=100_000 * 10_000)
+    assert tiny == 20_000   # 0.5 * 40k
+    assert huge == 80_000   # 2.0 * 40k
+
+
+def test_scale_iterations_rounds_to_thousand():
+    out = scale_iterations_for_scene(40_000, n_cameras=83, dense_pts=83 * 10_000)
+    assert out % 1000 == 0
+
+
 def test_quality_preset_maximum_more_iterations_and_splats():
     auto = compute_budget(
         gpu=GPU_48GB, image_sizes=[(1024, 1024)] * 30, dense_pts=500_000,
@@ -287,8 +329,14 @@ def test_quality_preset_maximum_more_iterations_and_splats():
         gpu=GPU_48GB, image_sizes=[(1024, 1024)] * 30, dense_pts=500_000,
         quality_preset="Maximum",
     )
-    assert maximum.iterations == QUALITY_ITERATIONS["Maximum"]
-    assert auto.iterations == QUALITY_ITERATIONS["Auto"]
+    # Same scene → same scale factor, so Maximum's larger base stays larger.
+    assert maximum.iterations > auto.iterations
+    assert maximum.iterations == scale_iterations_for_scene(
+        QUALITY_ITERATIONS["Maximum"], 30, 500_000
+    )
+    assert auto.iterations == scale_iterations_for_scene(
+        QUALITY_ITERATIONS["Auto"], 30, 500_000
+    )
     assert maximum.target_splats >= auto.target_splats
 
 

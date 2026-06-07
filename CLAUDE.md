@@ -94,10 +94,15 @@ The `test_ui` tests require streamlit.
 - GPU arch support: `7.0;7.5;8.0;8.6;8.9;9.0` (Volta V100, Turing RTX 2000/T4, Ampere, Ada, Hopper)
 - ffmpeg is installed in the image (required for timelapse MP4 generation)
 - `MAX_IMAGE_SIDE` is NOT set in docker-compose.yml — budget.py picks it from VRAM at runtime
-- **IMPORTANT:** All `pip install` in the Dockerfile MUST use `python -m pip`, NOT bare `pip`.
-  The CUDA base image has python3.10 as system default; bare `pip` installs to python3.10's
-  site-packages, but the runtime `python` symlink points to python3.11. This caused the v0.1.0
-  worker crash (ImportError for numpy/plyfile at watcher startup).
+- **IMPORTANT (current image):** the Dockerfile was rewritten to use Ubuntu 22.04's
+  **native python3.10** — no python3.11 symlink gymnastics. `python3-pip` targets
+  3.10, `python3-setuptools` provides `pkg_resources` (supervisor needs it; do NOT
+  upgrade setuptools past 80), and gsplat installs from its **prebuilt wheel index**
+  (docs.gsplat.studio, cp310) so the container never JIT-compiles on first run.
+  Still use `python3 -m pip` (never bare `pip`). The build runs a smoke test that
+  imports all 16 packages + asserts gsplat ships a precompiled `.so`, so a broken
+  image fails the build instead of crashing on the client (the v0.1.0 failure mode).
+  A `HEALTHCHECK` hits Streamlit's `/_stcore/health`. Client run guide: `docker/README.md`.
 
 ## Key architectural decisions
 
@@ -170,14 +175,16 @@ from `sigmoid(x)` to `abs(x).clamp(0, 1)`. This forces low-opacity Gaussians to 
 contribute or be pruned — eliminates hazy "Milky Way" artifacts seen with MCMC in
 indoor/uniform-background scenes. Controlled by `taming.enabled` (default true).
 
-## VRAM class → max_image_side table (budget.py)
+## VRAM class → max_image_side table (budget.py `_VRAM_IMAGE_SIDE_TABLE`)
 | VRAM      | max_image_side |
 |-----------|---------------|
-| 48 GB+    | 3200 px       |
-| 24 GB     | 2800 px       |
-| 16 GB     | 2200 px       |
-| 12 GB     | 1800 px       |
+| 48 GB+    | 4096 px       |
+| 24 GB     | 3200 px       |
+| 16 GB     | 2600 px       |
+| 12 GB     | 2000 px       |
 | < 12 GB   | 1600 px       |
+(These are the *recommended* sides; `compute_budget` steps them down further
+when the splat×resolution VRAM estimate wouldn't fit — see `find_max_image_side_that_fits`.)
 
 ## Quality preset defaults (config.yaml)
 | Setting               | Auto     | Maximum  |
@@ -302,29 +309,41 @@ When touching `pipeline.py` or `config.yaml`, pull first and rebase to avoid con
 
 ## Pending work
 
-### Ready to implement (discussed, approach agreed)
+### DONE (branch claude/gs-trainer-status-uM1x1, 2026-06-07)
 
-**A — Iteration auto-scaling** (`budget.py` + `auto_adjust_config_for_scene` in `train_mcmc.py`)
-- Signal: `dense_pts / n_cameras` — overlap quality proxy from Metashape dense cloud
-  - < 5,000 pts/cam → sparse capture → add 30% more iterations
-  - 5k–30k pts/cam → normal
-  - > 30k pts/cam → dense, could reduce iterations slightly
-- Base formula: `iterations = 40_000 * sqrt(n_cameras / 150)` (Auto preset)
-- `budget.py` has all inputs; pass adjusted iterations into TrainerConfig
-- Do NOT touch the fixed 40k/100k presets — make this additive scaling on top of them
+**A — Iteration auto-scaling** ✅ `budget.scale_iterations_for_scene(base, n_cameras, dense_pts)`
+- `cam_factor = sqrt(n_cameras / 150)` × density factor (sparse <5k/cam → ×1.3,
+  dense >30k/cam → ×0.9), clamped to [0.5×, 2.0×] base, rounded to nearest 1k.
+- Applied in `compute_budget` → `budget.iterations`. `pipeline.py` syncs the
+  trainer to `budget.iterations` so training never silently runs a different
+  count than preflight/ETA promised. Preset constants (40k/100k) untouched.
 
-**B — Preflight quality warning for sparse captures** (`ui/preflight.py`, `PreflightReport`)
-- Add `overlap_density: float` field = `dense_pts / n_cameras` to `PreflightReport`
-- Add warning string when `overlap_density < 5_000`: "Dense cloud is sparse
-  (X pts/camera). Check image overlap in Metashape before training."
-- Show in preflight screen before user hits Start
-- `PreflightReport` already has `dense_pts` and `n_cameras` — trivial to add
+**B — Preflight sparse-capture warning** ✅ `PreflightReport.overlap_density` +
+warning when `< 5_000` pts/cam, surfaced on the preflight screen.
 
-**C — Dynamic depth regularization** (`auto_adjust_config_for_scene` in `train_mcmc.py`)
-- `depth_reg_weight` is currently static in config.yaml (0.001)
-- When `overlap_density < 5_000` or `n_cameras < 50`: raise to 0.01
-- When `overlap_density > 30_000`: set to 0 (dense cloud makes it redundant)
-- Avoids fighting depth reg on already-excellent captures
+**C — Dynamic depth regularization** ✅ `auto_adjust_config_for_scene(cfg, n_cameras, dense_pts=...)`
+- sparse (<5k/cam) or `n_cameras<50` → `depth_reg_weight=max(.,0.01)`;
+  very dense (>30k/cam) → `0.0`. `pipeline.py` passes `budget.dense_pts`.
+
+**Robustness / bug fixes (adversarial audit)** ✅
+- **Crash reconciliation** (`watcher._reconcile_dead_subprocess`): a trainer
+  killed mid-job (OOM-killer SIGKILL, segfault, watchdog SIGTERM) used to leave
+  state.json non-terminal → UI spun forever. Now forced FAILED on nonzero exit.
+- **Preflight tempdir leak** (`ui/preflight.py`): extracted bundles (multi-GB)
+  are now `rmtree`'d in a finally when preflight owns the dir; upload tempdirs
+  cleaned in `app.py`. Prevents `/tmp` filling → all-uploads-fail.
+- **Phantom "pending" job id** (`app.py`): dashboard re-resolves the job id each
+  refresh instead of latching onto the placeholder when the GPU is busy.
+- **Atomic inbox staging** (`app.py`): zips are staged as `*.zip.part` then
+  atomically renamed, so the watcher can't claim a half-copied bundle.
+- **Intermediate-PLY memory blowup** (`live_view.py`): the multi-GB intermediate
+  download is now opt-in (checkbox), not read into RAM on every 5s refresh.
+- **Preflight image-count check** (`ui/preflight.py`): mismatched/missing photos
+  caught at preflight, not after the user clicks Start.
+- **UI health banner** (`ui/health.py` + `app.py`): landing page shows GPU
+  status (red banner + fix instructions when no GPU visible — the #1 client
+  deploy failure) and a worker-heartbeat warning. Watcher writes the heartbeat.
+- **Docker HEALTHCHECK** + client `docker/README.md` (run + troubleshooting).
 
 ### Other pending
 - UI: filter comparison view (let user choose filter level and download)

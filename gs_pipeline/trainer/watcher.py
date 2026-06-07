@@ -147,7 +147,46 @@ def process_one_subprocess(
         proc = subprocess.Popen(cmd, stdout=out_log, stderr=err_log, env=env)
         proc.wait()
     _log.info("trainer for job %s exited with code %s", job_id, proc.returncode)
+    if proc.returncode != 0:
+        # The subprocess may have died WITHOUT writing a terminal state.json —
+        # SIGKILL from the kernel OOM-killer, a CUDA driver segfault, or the
+        # progress watchdog's SIGTERM. run_job only writes FAILED from its own
+        # except handler, which a hard kill skips. Left unreconciled, state.json
+        # stays in training/preflight and the live dashboard spins forever.
+        _reconcile_dead_subprocess(paths, job_id, proc.returncode)
     return zip_path
+
+
+def _reconcile_dead_subprocess(paths: WatcherPaths, job_id: str, returncode: int) -> None:
+    """Force a job FAILED if its subprocess exited nonzero without finishing.
+
+    A graceful failure inside ``run_job`` already wrote a terminal state.json
+    (and returns exit code 1); we detect that and leave it untouched. We only
+    act when the state is still non-terminal — i.e. the process was killed
+    before it could record its own fate.
+    """
+    state_path = state_path_for(paths.work, job_id)
+    js = safe_read_state(state_path)
+    if js is None:
+        return  # never wrote state; startup recovery / unclaim path handles it
+    if js.state in (State.DONE, State.FAILED):
+        return  # the subprocess recorded its own terminal state — trust it
+    msg = (
+        f"Trainer process exited abnormally (code {returncode}) before "
+        f"finishing. This usually means the GPU ran out of memory or the job "
+        f"was killed. See logs/{job_id}/runner.err for the full traceback."
+    )
+    try:
+        js.mark_failed(msg)
+    except Exception:
+        js.error_msg = msg
+        js.state = State.FAILED
+        js.status_msg = "failed"
+    from gs_pipeline.trainer.job_state import write_state
+    write_state(js, state_path)
+    _log.warning(
+        "Reconciled dead trainer for job %s (exit %s) → FAILED", job_id, returncode
+    )
 
 
 def _recover_stale_claims(paths: WatcherPaths) -> int:
@@ -224,6 +263,21 @@ def _unclaim(claim_path: Path, inbox: Path) -> None:
         _log.warning("Failed to unclaim %s: %s", claim_path, e)
 
 
+def _write_worker_heartbeat(logs_dir: Path) -> None:
+    """Best-effort heartbeat file the UI's health check reads. Never raises.
+
+    Kept import-light (no torch/numpy) so it can't reintroduce a watcher
+    startup crash. Mirrors ui.health.HEARTBEAT_FILENAME without importing it.
+    """
+    try:
+        Path(logs_dir).mkdir(parents=True, exist_ok=True)
+        (Path(logs_dir) / "worker_heartbeat.txt").write_text(
+            str(time.time()), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
 def run_forever(
     paths: WatcherPaths,
     *,
@@ -244,6 +298,9 @@ def run_forever(
     while True:
         if stop_event is not None and stop_event.is_set():
             return
+        # Heartbeat so the UI can tell the user the trainer is actually alive
+        # (vs. crashed on startup — the original v0.1.0 failure mode).
+        _write_worker_heartbeat(paths.logs)
         claimed = process_one_subprocess(paths, quality_preset=quality_preset)
         if claimed is None:
             # Idle: sleep and rescan.

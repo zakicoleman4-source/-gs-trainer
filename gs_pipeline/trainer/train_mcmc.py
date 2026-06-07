@@ -208,8 +208,12 @@ def load_trainer_config(yaml_path: Path, *, iterations_override: Optional[int] =
     )
 
 
-def auto_adjust_config_for_scene(config: TrainerConfig, n_cameras: int) -> TrainerConfig:
-    """Auto-tune config settings based on camera count.
+def auto_adjust_config_for_scene(
+    config: TrainerConfig,
+    n_cameras: int,
+    dense_pts: Optional[int] = None,
+) -> TrainerConfig:
+    """Auto-tune config settings based on camera count and capture density.
 
     Small scenes need smaller holdout_stride (don't hold out too much data),
     faster divergence detection, and lower splat cap (underconstrained geometry).
@@ -218,6 +222,11 @@ def auto_adjust_config_for_scene(config: TrainerConfig, n_cameras: int) -> Train
     For very small scenes (< 6 cameras) we must ensure at least 2 training
     cameras remain after holdout — otherwise training is severely
     underconstrained or even impossible.
+
+    When ``dense_pts`` is supplied, the edge-aware depth regulariser is tuned
+    to the overlap density (``dense_pts / n_cameras``): sparse captures lean on
+    depth reg to stay geometrically stable, while a very dense Metashape cloud
+    already constrains geometry and depth reg only fights it.
     """
     from dataclasses import replace
     if n_cameras < 6:
@@ -226,31 +235,44 @@ def auto_adjust_config_for_scene(config: TrainerConfig, n_cameras: int) -> Train
         # train=[1,2]. For 2 cameras: stride must be > n_cameras to keep
         # at least 1 training cam.
         stride = max(n_cameras, 2)  # effectively hold out only camera 0
-        return replace(config,
+        config = replace(config,
             holdout_stride=stride,
             divergence_check_at_step=3_000,
             divergence_min_psnr=8.0,   # very low bar for tiny scenes
             eval_every=2000,
         )
     elif n_cameras < 30:
-        return replace(config,
+        config = replace(config,
             holdout_stride=3,
             divergence_check_at_step=3_000,
             divergence_min_psnr=10.0,   # lower bar for tiny scenes
         )
     elif n_cameras < 80:
-        return replace(config,
+        config = replace(config,
             holdout_stride=3,
             divergence_check_at_step=6_000,
         )
     elif n_cameras < 150:
-        return replace(config, holdout_stride=5)
+        config = replace(config, holdout_stride=5)
     elif n_cameras > 1000:
         # Large scenes: eval is expensive; do it less often
-        return replace(config,
+        config = replace(config,
             holdout_stride=16,
             eval_every=2000,
         )
+
+    # Dynamic depth regularisation, keyed on overlap density. Only applied when
+    # the caller knows the dense-cloud point count (preflight always does).
+    if dense_pts is not None:
+        pts_per_cam = max(int(dense_pts), 0) / max(int(n_cameras), 1)
+        if pts_per_cam < 5_000 or n_cameras < 50:
+            # Sparse capture / few views: boost depth reg for geometric stability.
+            config = replace(config, depth_reg_weight=max(config.depth_reg_weight, 0.01))
+        elif pts_per_cam > 30_000:
+            # Very dense cloud already constrains geometry; depth reg is redundant
+            # and can blur fine detail.
+            config = replace(config, depth_reg_weight=0.0)
+
     return config
 
 

@@ -185,10 +185,19 @@ def render_live_dashboard(
     mid_plys = intermediate_ply_paths(work_dir)
     if mid_plys:
         latest = mid_plys[-1]
-        st.markdown(f"**Latest intermediate ply** ({latest.name}):")
-        with latest.open("rb") as f:
+        try:
+            _sz_mb = latest.stat().st_size / 1e6
+        except OSError:
+            _sz_mb = 0.0
+        st.markdown(f"**Latest intermediate ply** ({latest.name}, {_sz_mb:.0f} MB):")
+        # Reading a multi-GB intermediate PLY into the UI process on EVERY 5s
+        # auto-refresh would balloon Streamlit's memory and stall (or OOM) the
+        # page on large scenes. Gate the read behind an opt-in so the file is
+        # only loaded when the user actually wants to download it.
+        if st.checkbox("Prepare intermediate .ply for download",
+                       key=f"prep_mid_{latest.name}"):
             st.download_button("Download intermediate .ply",
-                                data=f.read(),
+                                data=latest.read_bytes(),
                                 file_name=latest.name,
                                 mime="application/octet-stream",
                                 key=f"dl_mid_{latest.name}")

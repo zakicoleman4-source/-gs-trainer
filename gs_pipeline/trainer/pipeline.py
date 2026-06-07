@@ -207,10 +207,15 @@ def run_job(
             from dataclasses import replace as _dc_replace
             if config_yaml is not None:
                 _cfg = load_trainer_config(config_yaml)
-                _cfg = auto_adjust_config_for_scene(_cfg, n_cameras=len(scene))
+                _cfg = auto_adjust_config_for_scene(_cfg, n_cameras=len(scene), dense_pts=budget.dense_pts)
             else:
                 from gs_pipeline.trainer.train_mcmc import TrainerConfig
-                _cfg = auto_adjust_config_for_scene(TrainerConfig(), n_cameras=len(scene))
+                _cfg = auto_adjust_config_for_scene(TrainerConfig(), n_cameras=len(scene), dense_pts=budget.dense_pts)
+            # Single source of truth for iteration count: budget.iterations is
+            # auto-scaled for scene size + density (see budget.scale_iterations_for_scene)
+            # and is what preflight/ETA already display. Sync the trainer to it so
+            # training never silently runs a different number than the UI promised.
+            _cfg = _dc_replace(_cfg, iterations=budget.iterations)
             # Auto-enable appearance conditioning when exposure variation detected.
             if _appearance_note and not _cfg.appearance_enabled:
                 _cfg = _dc_replace(_cfg, appearance_enabled=True)

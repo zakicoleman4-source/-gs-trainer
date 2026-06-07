@@ -56,7 +56,12 @@ def test_run_preflight_happy(synth_zip: Path, tmp_path: Path):
     assert report.n_cameras == 6
     assert report.dense_pts_after_downsample > 0
     assert report.target_splats >= 500_000  # floor
-    assert report.iterations == 40_000
+    # Iterations are auto-scaled for scene size + density (6-camera synthetic).
+    from gs_pipeline.trainer.budget import scale_iterations_for_scene
+    assert report.iterations == scale_iterations_for_scene(
+        40_000, report.n_cameras, report.dense_pts_after_downsample
+    )
+    assert report.overlap_density > 0
     assert report.gpu_name == GPU_24.name
 
 

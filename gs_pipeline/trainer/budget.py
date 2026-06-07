@@ -182,6 +182,50 @@ def compute_target_splats(
     return target, exceeded
 
 
+def scale_iterations_for_scene(
+    base_iterations: int,
+    n_cameras: int,
+    dense_pts: int,
+    *,
+    ref_cameras: int = 150,
+    min_factor: float = 0.5,
+    max_factor: float = 2.0,
+) -> int:
+    """Scale the preset iteration count to scene size + capture density.
+
+    The fixed presets (40k Auto / 100k Maximum) are calibrated at the
+    reference scale of ``ref_cameras`` (150). This applies an *additive* layer
+    on top of them — the preset constants in ``QUALITY_ITERATIONS`` are never
+    mutated. Two independent signals are multiplied then clamped:
+
+    * **Camera count** — convergence time grows with the number of views.
+      ``sqrt(n_cameras / ref_cameras)`` scales sub-linearly so a 3000-camera
+      drone set asks for more iterations without exploding to 200k.
+    * **Overlap density** (``dense_pts / n_cameras``) — a Metashape proxy for
+      capture quality. Sparse captures (< 5k pts/cam) get +30% iterations to
+      converge; very dense captures (> 30k pts/cam) shave 10%.
+
+    The product is clamped to ``[min_factor, max_factor] × base_iterations`` so
+    no scene over- or under-trains wildly, then rounded to the nearest 1000.
+    """
+    if base_iterations <= 0:
+        return 0
+    n_cameras = max(int(n_cameras), 1)
+    cam_factor = math.sqrt(n_cameras / float(ref_cameras))
+
+    pts_per_cam = max(int(dense_pts), 0) / n_cameras
+    if pts_per_cam < 5_000:
+        density_factor = 1.3
+    elif pts_per_cam > 30_000:
+        density_factor = 0.9
+    else:
+        density_factor = 1.0
+
+    factor = max(min_factor, min(max_factor, cam_factor * density_factor))
+    scaled = base_iterations * factor
+    return max(1000, int(round(scaled / 1000.0)) * 1000)
+
+
 def recommended_max_image_side(total_vram_bytes: int) -> int:
     """Pick max_image_side from the GPU's VRAM class."""
     for threshold, side in _VRAM_IMAGE_SIDE_TABLE:
@@ -385,7 +429,17 @@ def compute_budget(
         quality_mult=QUALITY_TARGET_MULT[quality_preset],
     )
 
+    base_iterations = QUALITY_ITERATIONS[quality_preset]
+    iterations = scale_iterations_for_scene(base_iterations, n_cameras, dense_pts)
+
     notes: list[str] = []
+    if iterations != base_iterations:
+        _ppc = dense_pts / max(n_cameras, 1)
+        notes.append(
+            f"Iterations auto-scaled to {iterations:,} (preset base "
+            f"{base_iterations:,}) for {n_cameras} cameras at "
+            f"{_ppc:,.0f} pts/camera."
+        )
     if downscale_factor < 1.0:
         notes.append(
             f"Image longest side {longest_side}px > cap {max_image_side}px; "
@@ -408,7 +462,7 @@ def compute_budget(
         total_megapixels=total_mp,
         dense_pts=dense_pts,
         target_splats=target,
-        iterations=QUALITY_ITERATIONS[quality_preset],
+        iterations=iterations,
         image_max_side=side_used,
         downscale_factor=downscale_factor,
         downscale_per_camera=downscale_per_camera,

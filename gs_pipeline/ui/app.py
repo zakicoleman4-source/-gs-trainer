@@ -42,8 +42,42 @@ def _init_state() -> None:
     st.session_state.setdefault("job_id", None)
 
 
+DEFAULT_LOGS = Path(os.environ.get("GS_LOGS", "/data/logs"))
+
+
+def _render_system_health() -> None:
+    """Tell the user up front if the GPU/worker isn't ready, so a misconfigured
+    deployment is obvious instead of a silent failure after upload."""
+    try:
+        from gs_pipeline.ui.health import gpu_status, worker_alive
+    except Exception:
+        return
+    gs = gpu_status()
+    if not gs.ok:
+        st.error(
+            "**No GPU detected inside the container.** Training needs an NVIDIA "
+            "GPU. You can still browse and preflight a bundle, but **training "
+            "will fail** until this is fixed.\n\n"
+            f"_Detail: {gs.detail}_\n\n"
+            "**Fix:** the host needs the NVIDIA driver + NVIDIA Container "
+            "Toolkit, and the container must be started with GPU access:\n\n"
+            "```\ndocker run --gpus all -p 8501:8501 \\\n"
+            "  -v gs_inbox:/data/inbox -v gs_outbox:/data/outbox \\\n"
+            "  -v gs_logs:/data/logs -v gs_work:/data/work \\\n"
+            "  swdsfd/gs-trainer:latest\n```"
+        )
+    else:
+        st.caption(f"GPU ready — {gs.detail}")
+    if worker_alive(DEFAULT_LOGS) is False:
+        st.warning(
+            "The trainer worker isn't responding (no recent heartbeat). "
+            "Uploaded jobs may not start — if this persists, restart the container."
+        )
+
+
 def _phase_upload() -> None:
     st.title(PAGE_TITLE)
+    _render_system_health()
     st.markdown(
         "Drag your Metashape export bundle (a `*_splat_bundle.zip`) into "
         "the area below. The trainer auto-tunes for your scene and GPU."
@@ -77,6 +111,9 @@ def _phase_upload() -> None:
             report = run_preflight(zip_path, quality_preset=quality)
     except Exception as exc:
         st.error(f"Bundle is not usable: {type(exc).__name__}: {exc}")
+        # Don't leak the uploaded copy on a rejected bundle.
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        st.session_state["uploaded_bundle_path"] = None
         return
 
     st.session_state["preflight"] = report
@@ -126,7 +163,33 @@ def _phase_preflight() -> None:
 
 
 def _phase_training() -> None:
-    job_id = st.session_state["job_id"]
+    job_id = st.session_state.get("job_id")
+    # The watcher may not have claimed our zip yet when we transitioned here
+    # (the GPU is busy with a prior job, or a big upload is still settling). In
+    # that case job_id is the "pending" placeholder, which points at no real
+    # job. Re-resolve it from the bundle name on every refresh instead of
+    # latching onto "pending" forever.
+    if job_id in (None, "pending"):
+        expected = st.session_state.get("expected_bundle_name")
+        resolved = _resolve_job_id(expected) if expected else "pending"
+        if resolved != "pending":
+            st.session_state["job_id"] = resolved
+            job_id = resolved
+
+    if job_id in (None, "pending"):
+        st.title("Preparing your job…")
+        st.info(
+            "Your bundle is queued. The trainer may be finishing another job, "
+            "or still picking this one up. This page updates automatically."
+        )
+        try:
+            from streamlit_autorefresh import st_autorefresh  # type: ignore
+            st_autorefresh(interval=3000, key="refresh_pending")
+        except Exception:
+            if st.button("Check now"):
+                st.rerun()
+        return
+
     js = render_live_dashboard(
         job_id=job_id, work_root=DEFAULT_WORK_ROOT,
     )
@@ -149,6 +212,7 @@ def _start_training(report: PreflightReport, quality: str) -> None:
     alongside the zip. The watcher reads it before spawning the trainer subprocess.
     """
     import json as _json
+    import os as _os
     zip_path = Path(st.session_state["uploaded_bundle_path"])
     DEFAULT_INBOX.mkdir(parents=True, exist_ok=True)
     target = DEFAULT_INBOX / zip_path.name
@@ -158,10 +222,20 @@ def _start_training(report: PreflightReport, quality: str) -> None:
         while (DEFAULT_INBOX / f"{zip_path.stem}_{i}.zip").exists():
             i += 1
         target = DEFAULT_INBOX / f"{zip_path.stem}_{i}.zip"
-    shutil.move(str(zip_path), str(target))
-    # Write per-job opts so the watcher can honour the UI's quality choice.
+    # Stage into the inbox under a non-".zip" name first. The watcher only
+    # claims files matching *.zip whose mtime is ≥2s old; staging + an atomic
+    # same-filesystem rename guarantees it can never grab a half-copied bundle
+    # (shutil.move across the /tmp→/data volume boundary is copy-then-delete,
+    # NOT atomic, so a slow large copy could otherwise be claimed mid-write).
+    staging = DEFAULT_INBOX / (target.name + ".part")
+    shutil.move(str(zip_path), str(staging))
+    # Write per-job opts BEFORE the zip appears, so it's present the instant
+    # the watcher claims the job (otherwise the quality choice can be missed).
     opts = {"quality": quality}
     target.with_suffix(".opts.json").write_text(_json.dumps(opts), encoding="utf-8")
+    _os.replace(str(staging), str(target))
+    # The uploaded copy now lives in the inbox; drop the upload tempdir.
+    shutil.rmtree(zip_path.parent, ignore_errors=True)
     # The watcher will rename to claim__<id>__name.zip; we discover the id
     # by polling inbox/ for that prefix on the live dashboard.
     st.session_state["expected_bundle_name"] = target.name
@@ -170,22 +244,37 @@ def _start_training(report: PreflightReport, quality: str) -> None:
     st.rerun()
 
 
+def _resolve_job_id(bundle_name: str) -> str:
+    """One non-blocking inbox scan for our claimed zip. "pending" if not found yet."""
+    if not bundle_name:
+        return "pending"
+    from gs_pipeline.trainer.watcher import CLAIM_PREFIX, _job_id_from_claim
+    for p in DEFAULT_INBOX.glob(f"{CLAIM_PREFIX}*__{bundle_name}"):
+        return _job_id_from_claim(p)
+    return "pending"
+
+
 def _wait_for_job_id(bundle_name: str, *, timeout_s: float = 30.0) -> str:
     """Block briefly until the watcher renames our zip to claim__<id>__name.zip.
 
-    Returns the id, or a placeholder so the dashboard still polls.
+    Returns the id, or "pending" so the dashboard keeps re-resolving (see
+    ``_phase_training``) instead of latching onto a phantom id.
     """
     import time
-    from gs_pipeline.trainer.watcher import CLAIM_PREFIX, _job_id_from_claim
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        for p in DEFAULT_INBOX.glob(f"{CLAIM_PREFIX}*__{bundle_name}"):
-            return _job_id_from_claim(p)
+        jid = _resolve_job_id(bundle_name)
+        if jid != "pending":
+            return jid
         time.sleep(0.5)
     return "pending"
 
 
 def _reset() -> None:
+    # Clean up the upload tempdir if it's still around (cancel before Start).
+    up = st.session_state.get("uploaded_bundle_path")
+    if up:
+        shutil.rmtree(Path(up).parent, ignore_errors=True)
     for key in ("phase", "preflight", "uploaded_bundle_path", "job_id"):
         st.session_state[key] = None
     st.session_state["phase"] = "upload"

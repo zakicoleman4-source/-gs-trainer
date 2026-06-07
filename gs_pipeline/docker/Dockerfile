@@ -105,4 +105,10 @@ ENV PYTHONPATH=/app \
 
 EXPOSE 8501
 
+# Report container health from Streamlit's own readiness endpoint. `docker ps`
+# then shows healthy/unhealthy, and `restart: unless-stopped` + orchestrators
+# can react. start-period is generous: first boot imports torch + warms CUDA.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
+    CMD curl -fsS http://localhost:8501/_stcore/health || exit 1
+
 ENTRYPOINT ["/entrypoint.sh"]
