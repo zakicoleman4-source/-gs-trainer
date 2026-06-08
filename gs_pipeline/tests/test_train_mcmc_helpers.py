@@ -336,7 +336,7 @@ def test_load_valid_mask_pinned_to_target_resolution(tmp_path: Path):
     the raw downscale factor (int truncation) could differ by a pixel and crash
     the loss multiply. The mask is now resized to the loaded image's shape.
     """
-    import torch
+    torch = pytest.importorskip("torch")
     from gs_pipeline.trainer.train_mcmc import _load_valid_mask
 
     # Original mask at an odd resolution that round() vs int() would disagree on.
@@ -355,13 +355,13 @@ def test_load_valid_mask_pinned_to_target_resolution(tmp_path: Path):
 
 
 def test_load_valid_mask_none_passthrough():
-    import torch
+    torch = pytest.importorskip("torch")
     from gs_pipeline.trainer.train_mcmc import _load_valid_mask
     assert _load_valid_mask(None, torch.device("cpu"), target_hw=(10, 10)) is None
 
 
 def test_load_valid_mask_already_matching_size_untouched(tmp_path: Path):
-    import torch
+    torch = pytest.importorskip("torch")
     from gs_pipeline.trainer.train_mcmc import _load_valid_mask
     mask_path = tmp_path / "IMG_002.png"
     _make_mask_png(mask_path, w=64, h=48)
