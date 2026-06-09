@@ -345,6 +345,13 @@ warning when `< 5_000` pts/cam, surfaced on the preflight screen.
   deploy failure) and a worker-heartbeat warning. Watcher writes the heartbeat.
 - **Docker HEALTHCHECK** + client `docker/README.md` (run + troubleshooting).
 
+### DONE (2026-06-09)
+
+**UI auto-attach to watcher-started jobs** ✅ `app.py: _find_active_job()`
+- Scans `work/*/state.json` on every page load; if a running job is found and
+  the session has no job_id, jumps straight to the training dashboard.
+- Fixes blank upload screen when a bundle is dropped directly into the inbox.
+
 ### Other pending
 - UI: filter comparison view (let user choose filter level and download)
 - UI preflight: show large-scene mode info (block count, cameras per block)
