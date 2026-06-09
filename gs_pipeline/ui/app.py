@@ -280,10 +280,40 @@ def _reset() -> None:
     st.session_state["phase"] = "upload"
 
 
+def _find_active_job(work_root: Path) -> str | None:
+    """Return the job_id of any currently-running job found on disk.
+
+    Allows the UI to auto-attach to a job the watcher started before the
+    browser session opened (e.g. a bundle dropped directly into the inbox).
+    """
+    import json
+
+    active_states = {"training", "preflight", "init", "filtering"}
+    candidates = sorted(
+        work_root.glob("*/state.json"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for state_file in candidates:
+        try:
+            data = json.loads(state_file.read_text())
+            if data.get("state") in active_states:
+                return data["job_id"]
+        except Exception:
+            pass
+    return None
+
+
 def main() -> None:
     st.set_page_config(page_title=PAGE_TITLE, page_icon=":milky_way:", layout="wide")
     _init_state()
     phase = st.session_state["phase"]
+    if phase == "upload" and st.session_state.get("job_id") is None:
+        active = _find_active_job(DEFAULT_WORK_ROOT)
+        if active:
+            st.session_state["job_id"] = active
+            st.session_state["phase"] = "training"
+            phase = "training"
     if phase == "upload":
         _phase_upload()
     elif phase == "preflight":
