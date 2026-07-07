@@ -113,6 +113,7 @@ class OutputsSnapshot:
     preview_strip_png: Optional[str] = None   # path to latest 3-panel strip
     timelapse_mp4: Optional[str] = None       # path to training timelapse (written at end)
     orbit_mp4: Optional[str] = None           # path to cinematic orbit fly-through of final splat
+    viewer_html: Optional[str] = None         # self-contained results page (viewer.html)
     final_ply: Optional[str] = None
     final_splat: Optional[str] = None         # path to scene.splat (compact binary)
     final_ply_unfiltered: Optional[str] = None  # pre-filter backup

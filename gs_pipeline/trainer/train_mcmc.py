@@ -1001,6 +1001,23 @@ def train(
             if orbit_path:
                 _log.info("orbit video written: %s", orbit_path)
 
+        # Self-contained results page (viewer.html) next to the scene files:
+        # orbit video + metrics + downloads + SuperSplat hand-off. Best-effort.
+        viewer_path: Optional[str] = None
+        try:
+            from gs_pipeline.trainer.viewer_html import (
+                build_context_from_outputs, write_results_viewer,
+            )
+            _vctx = build_context_from_outputs(
+                title=str(job_state.job_id),
+                outbox_dir=outbox_dir,
+                psnr_db=_final_psnr, ssim=_final_ssim, splat_count=_final_count,
+                orbit_mp4=orbit_path, timelapse_mp4=timelapse_path,
+            )
+            viewer_path = write_results_viewer(outbox_dir / "viewer.html", _vctx)
+        except Exception as _v_exc:  # pragma: no cover - defensive
+            _log.warning("viewer.html generation failed: %s", _v_exc)
+
         _splat_path = outbox_dir / "scene.splat"
         _unfiltered_path = outbox_dir / "scene_unfiltered.ply"
 
@@ -1019,6 +1036,7 @@ def train(
             report_json=str(work_dir / "report.json"),
             timelapse_mp4=timelapse_path,
             orbit_mp4=orbit_path,
+            viewer_html=viewer_path,
         )
     finally:
         watchdog.stop()
