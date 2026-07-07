@@ -210,6 +210,7 @@ def partition_scene(
     overlap_factor: float = 0.20,
     visibility_threshold: float = 0.25,
     min_cameras_per_block: int = 20,
+    grid_override: Optional[tuple[int, int]] = None,
 ) -> Optional[list[SceneBlock]]:
     """Partition a large scene into spatial blocks for independent training.
 
@@ -236,6 +237,10 @@ def partition_scene(
             be assigned to a block (VastGaussian visibility criterion).
         min_cameras_per_block: blocks with fewer cameras after reassignment
             are merged into their largest adjacent neighbour.
+        grid_override: optional ``(rows, cols)`` that overrides the camera-count
+            auto-grid — pass the VRAM-aware grid from
+            ``city_scale.recommend_grid_for_vram`` for density-adaptive tiling at
+            city scale. ``None`` (default) preserves the camera-count behaviour.
 
     Returns:
         A list of ``SceneBlock`` objects, or ``None`` if partitioning would
@@ -252,8 +257,14 @@ def partition_scene(
     # ------------------------------------------------------------------
     # Step 2: Auto-compute grid
     # ------------------------------------------------------------------
-    rows, cols = _auto_grid_size(n_cameras, target_cameras_per_block)
-    _log.info("partition_scene: grid %d × %d (%d blocks)", rows, cols, rows * cols)
+    if grid_override is not None:
+        rows, cols = int(grid_override[0]), int(grid_override[1])
+        rows = max(1, rows)
+        cols = max(1, cols)
+        _log.info("partition_scene: grid %d × %d (VRAM-aware override)", rows, cols)
+    else:
+        rows, cols = _auto_grid_size(n_cameras, target_cameras_per_block)
+        _log.info("partition_scene: grid %d × %d (%d blocks)", rows, cols, rows * cols)
 
     # ------------------------------------------------------------------
     # Step 3: Determine horizontal axes and project camera positions
