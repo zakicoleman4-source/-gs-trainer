@@ -126,6 +126,15 @@ class TrainerConfig:
     fisher_prune_enabled: bool = False    # Fisher info pruning post-training (off by default)
     fisher_prune_ratio: float = 0.5       # keep this fraction of splats by gradient importance
     fisher_prune_n_views: int = 20        # training views sampled for gradient accumulation
+    # Cinematic orbit fly-through of the final splat (scene_orbit.mp4).
+    orbit_enabled: bool = True
+    orbit_n_frames: int = 120
+    orbit_fps: int = 30
+    orbit_width: int = 1280
+    orbit_height: int = 720
+    orbit_radius_scale: float = 1.0
+    orbit_height_scale: float = 1.0
+    orbit_fov_deg: Optional[float] = None
 
 
 def load_trainer_config(yaml_path: Path, *, iterations_override: Optional[int] = None) -> TrainerConfig:
@@ -205,6 +214,17 @@ def load_trainer_config(yaml_path: Path, *, iterations_override: Optional[int] =
         fisher_prune_enabled=bool(raw.get("fisher_prune", {}).get("enabled", False)),
         fisher_prune_ratio=float(raw.get("fisher_prune", {}).get("keep_ratio", 0.5)),
         fisher_prune_n_views=int(raw.get("fisher_prune", {}).get("n_views", 20)),
+        orbit_enabled=bool(raw.get("orbit_video", {}).get("enabled", True)),
+        orbit_n_frames=int(raw.get("orbit_video", {}).get("n_frames", 120)),
+        orbit_fps=int(raw.get("orbit_video", {}).get("fps", 30)),
+        orbit_width=int(raw.get("orbit_video", {}).get("width", 1280)),
+        orbit_height=int(raw.get("orbit_video", {}).get("height", 720)),
+        orbit_radius_scale=float(raw.get("orbit_video", {}).get("radius_scale", 1.0)),
+        orbit_height_scale=float(raw.get("orbit_video", {}).get("height_scale", 1.0)),
+        orbit_fov_deg=(
+            None if raw.get("orbit_video", {}).get("fov_deg") is None
+            else float(raw.get("orbit_video", {}).get("fov_deg"))
+        ),
     )
 
 
@@ -891,6 +911,7 @@ def train(
 
         # Final per-camera evaluation with the filtered splats.
         _per_cam_stats: list[dict] = []
+        _final_ri = None  # reused by the orbit render below; guard if eval setup fails
         try:
             _final_ri = RenderInputs(
                 means=torch.from_numpy(_final_np[0]).float().to(device),
@@ -956,6 +977,30 @@ def train(
                 timelapse_path = str(tl_out)
                 _log.info("timelapse written: %s", tl_out)
 
+        # Cinematic orbit fly-through of the FINAL splat. Best-effort: a failure
+        # here must never fail an otherwise-successful job (render_orbit_video
+        # swallows its own exceptions and returns None).
+        orbit_path: Optional[str] = None
+        if config.orbit_enabled and _final_ri is not None:
+            from gs_pipeline.trainer.orbit_render import OrbitConfig, render_orbit_video
+            orbit_cfg = OrbitConfig(
+                enabled=True,
+                n_frames=config.orbit_n_frames, fps=config.orbit_fps,
+                width=config.orbit_width, height=config.orbit_height,
+                radius_scale=config.orbit_radius_scale,
+                height_scale=config.orbit_height_scale,
+                fov_deg=config.orbit_fov_deg,
+            )
+            orbit_path = render_orbit_video(
+                _final_ri, scene=scene, config=orbit_cfg,
+                near_plane=near, far_plane=far,
+                out_path=outbox_dir / "scene_orbit.mp4",
+                work_dir=work_dir,
+                content_points=_final_np[0],  # final Gaussian means = content centroid
+            )
+            if orbit_path:
+                _log.info("orbit video written: %s", orbit_path)
+
         _splat_path = outbox_dir / "scene.splat"
         _unfiltered_path = outbox_dir / "scene_unfiltered.ply"
 
@@ -973,6 +1018,7 @@ def train(
             metrics_csv=str(metrics_path),
             report_json=str(work_dir / "report.json"),
             timelapse_mp4=timelapse_path,
+            orbit_mp4=orbit_path,
         )
     finally:
         watchdog.stop()
