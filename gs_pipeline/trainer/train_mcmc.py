@@ -944,6 +944,25 @@ def train(
 
         _final_count = int(_final_np[0].shape[0])
 
+        # Integrity gate: catch silently-broken output (NaN, collapsed, blank)
+        # so a "doesn't work" scene is flagged with an explanation instead of
+        # shipped as if fine. Never raises — a QA crash must not fail the job.
+        _qa_dict = None
+        try:
+            from gs_pipeline.trainer.scene_qa import validate_splats
+            _qa = validate_splats(
+                _final_np[0], _final_np[1], _final_np[2], _final_np[3], _final_np[4],
+            )
+            _qa_dict = _qa.to_dict()
+            if _qa.failed:
+                _log.error("SCENE QA FAILED — %s", _qa.verdict())
+            elif _qa.has_warnings():
+                _log.warning("Scene QA warnings — %s", _qa.verdict())
+            else:
+                _log.info("Scene QA: %s", _qa.verdict())
+        except Exception as _qa_exc:  # pragma: no cover - defensive
+            _log.warning("scene QA failed to run: %s", _qa_exc)
+
         report = {
             "job_id": job_state.job_id,
             "final_step": config.iterations,
@@ -953,6 +972,7 @@ def train(
             "holdout_per_camera": _per_cam_stats,
             "preflight": job_state.preflight.__dict__ if job_state.preflight else None,
             "filter": filter_report_dict if filter_report_dict else None,
+            "scene_qa": _qa_dict,
         }
 
         from gs_pipeline.trainer.quality_report import generate_quality_report

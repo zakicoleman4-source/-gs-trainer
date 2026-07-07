@@ -274,6 +274,20 @@ def render_live_dashboard(
             import json as _json
             try:
                 _rpt = _json.loads(Path(report_json_path).read_text(encoding="utf-8"))
+                # Integrity gate verdict: make a silently-broken scene loud.
+                _qa = _rpt.get("scene_qa")
+                if _qa:
+                    if _qa.get("passed") is False:
+                        st.error(
+                            "**Scene integrity check FAILED.** The exported splat "
+                            "may not render correctly.\n\n"
+                            f"_{_qa.get('verdict', '')}_\n\n"
+                            "Common causes: too few/misaligned photos, a bad dense "
+                            "cloud, or too few iterations. Re-check the input bundle "
+                            "or try the Maximum preset."
+                        )
+                    elif any(i.get("severity") == "warn" for i in _qa.get("issues", [])):
+                        st.warning(f"Scene quality warning — {_qa.get('verdict', '')}")
                 _filt = _rpt.get("filter")
                 if _filt and _filt.get("n_input"):
                     n_in = _filt["n_input"]
