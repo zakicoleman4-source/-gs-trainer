@@ -352,6 +352,43 @@ warning when `< 5_000` pts/cam, surfaced on the preflight screen.
   the session has no job_id, jumps straight to the training dashboard.
 - Fixes blank upload screen when a bundle is dropped directly into the inbox.
 
+### DONE (2026-06-14, branch claude/docker-setup-instructions-ucj055) — "impress + robustness" batch
+
+**Cinematic orbit fly-through** ✅ `trainer/orbit_render.py`
+- Renders a smooth turntable orbit of the FINAL splat → `scene_orbit.mp4`.
+  Orbit geometry (centre, up, radius, height, FoV) derived entirely from the
+  training cameras + content centroid — no per-scene tuning. Poses use the
+  trainer's OpenCV w2c convention (rows = [right, down, forward]); pure-numpy
+  pose maths is unit-tested independent of the GPU (21 tests) so a
+  handedness/mirroring regression fails CI. Best-effort in `train_mcmc` finalize
+  (never fails the job). `OutputsSnapshot.orbit_mp4`; `orbit_video:` config.
+
+**Self-contained results viewer** ✅ `trainer/viewer_html.py`
+- Writes `viewer.html` next to the scene files: theme-aware, dependency-free
+  page with the orbit video, metrics, download cards, and a one-click SuperSplat
+  hand-off for interactive orbiting. Deliberately NOT a hand-rolled WebGL
+  renderer (can't validate headless; a wrong one renders blank). Pure string gen,
+  11 tests + Chromium visual check. Streamlit dashboard now plays the orbit
+  inline and offers `scene_orbit.mp4` + `viewer.html`. `OutputsSnapshot.viewer_html`.
+
+**Scene integrity gate** ✅ `trainer/scene_qa.py`
+- `validate_splats()` runs conservative checks over the final Gaussians and
+  returns pass/warn/fail (fail: empty / non-finite / collapsed / blank /
+  degenerate rotations). Verdict → `report.json["scene_qa"]` + loud UI banner.
+  Turns silent "doesn't work" garbage output into an explained failure. 11 tests.
+
+**Deferred (need a GPU to validate — do NOT ship un-validated):**
+- **Bilateral grid** exposure conditioning (replace 3-scalar `appearance`).
+  gsplat ships a fused bilateral grid; wire into `train_mcmc` photometric loss.
+- **In-training camera pose refinement** (gsplat `pose_opt`). CAUTION: interacts
+  with the K pre-scaling in `pipeline.py` — refine extrinsics only at first.
+- **2DGS "mesh export" mode** (`rasterization_2dgs` + TSDF) as an optional trainer
+  variant → download an OBJ/GLB alongside the splat.
+- **SPZ/SOG compressed export**: needs validation against a reference viewer
+  (quantization constants); a subtly-wrong encoder ships broken files.
+- NOTE: anti-aliasing (`rasterizer.antialias`) and coarse-to-fine
+  `prog_res_*` are ALREADY implemented — the earlier research report missed this.
+
 ### Other pending
 - UI: filter comparison view (let user choose filter level and download)
 - UI preflight: show large-scene mode info (block count, cameras per block)
