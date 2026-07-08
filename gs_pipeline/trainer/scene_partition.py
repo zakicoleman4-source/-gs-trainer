@@ -398,16 +398,20 @@ def partition_scene(
 
             t_min = cell_tight_min[rc]
             t_max = cell_tight_max[rc]
-            # Replace ±inf in tight bounds with actual camera-position extremes.
+            # Replace ±inf on the up-axis with the SCENE vertical extent
+            # (vis_up_min/max spans both the point cloud and the cameras). Using
+            # the camera altitude range instead collapsed the tight bound to a
+            # near-zero slab for constant-altitude drone grids, so merge_block_plys
+            # then cropped away all ground/building geometry (bug #4).
             t_min_out = t_min.copy()
             t_max_out = t_max.copy()
-            t_min_out[up_ax] = cam_positions[:, up_ax].min()
-            t_max_out[up_ax] = cam_positions[:, up_ax].max()
+            t_min_out[up_ax] = vis_up_min
+            t_max_out[up_ax] = vis_up_max
 
             e_min_out = e_min.copy()
             e_max_out = e_max.copy()
-            e_min_out[up_ax] = cam_positions[:, up_ax].min() - overlap_factor * cell_size
-            e_max_out[up_ax] = cam_positions[:, up_ax].max() + overlap_factor * cell_size
+            e_min_out[up_ax] = vis_up_min - overlap_factor * cell_size
+            e_max_out[up_ax] = vis_up_max + overlap_factor * cell_size
 
             blocks.append(SceneBlock(
                 block_id=block_id,

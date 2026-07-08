@@ -249,6 +249,39 @@ def test_partition_scene_basic():
 # 6. test_should_partition_threshold
 # ---------------------------------------------------------------------------
 
+def test_partition_tight_bounds_cover_ground_for_constant_altitude_capture():
+    """Regression (#4): a constant-altitude drone grid must not collapse the
+    tight up-axis bound to the camera altitude. When it did, merge_block_plys —
+    which crops trained Gaussians to each block's tight AABB on all 3 axes —
+    deleted every ground/building splat (up-coord far below the cameras),
+    producing a near-empty scene.ply.
+    """
+    n_cols_cam, n_rows_cam = 20, 30
+    n_cams = n_cols_cam * n_rows_cam
+    xs = np.linspace(0.0, 100.0, n_cols_cam)
+    ys = np.linspace(0.0, 100.0, n_rows_cam)
+    xx, yy = np.meshgrid(xs, ys)
+    # All cameras at a single altitude (up axis = Z) — the drone-grid case.
+    cam_positions = np.column_stack([xx.ravel(), yy.ravel(), np.full(n_cams, 10.0)])
+    scene = _make_synthetic_scene(cam_positions, width=4000.0, height=3000.0, f=3000.0)
+    # Geometry spans the full vertical extent [0,100]; the tight up-axis bound
+    # must not collapse to the single camera altitude (10).
+    init_cloud = _make_synthetic_init_cloud(n_points=20_000, xyz_min=0.0, xyz_max=100.0)
+    xyz = init_cloud.xyz
+
+    blocks = partition_scene(
+        scene, init_cloud, target_cameras_per_block=150,
+        overlap_factor=0.20, visibility_threshold=0.25, min_cameras_per_block=20,
+    )
+    # The union of block tight AABBs (what merge crops to) must retain the
+    # overwhelming majority of ground geometry.
+    inside = np.zeros(xyz.shape[0], dtype=bool)
+    for b in blocks:
+        inside |= np.all((xyz >= b.tight_min) & (xyz <= b.tight_max), axis=1)
+    frac = float(inside.mean())
+    assert frac > 0.8, f"only {frac:.1%} of ground points inside any block tight AABB (up-axis crop bug)"
+
+
 def test_should_partition_threshold():
     """Below threshold → False; at or above → True."""
     assert should_partition(499) is False

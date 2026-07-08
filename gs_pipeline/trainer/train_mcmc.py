@@ -1004,13 +1004,16 @@ def _oom_recovery(
 ):
     """Emergency OOM recovery: prune weakest splats, rebuild optimizer, continue."""
     import torch
-    from gs_pipeline.trainer.oom_guard import clear_cuda_cache
+    from gs_pipeline.trainer.oom_guard import clear_cuda_cache, OOMRecoveryExhausted
 
     clear_cuda_cache()
 
     n_before = means.shape[0]
     if oom_count >= 5 or n_before < 10_000:
-        raise RuntimeError(
+        # Raise a typed OOM signal (not a bare RuntimeError) so the pipeline's
+        # is_cuda_oom gate recognises it and retries the whole job at lower
+        # resolution instead of failing the job outright (bug #5).
+        raise OOMRecoveryExhausted(
             f"OOM recovery exhausted after {oom_count + 1} attempts "
             f"({n_before:,} splats remaining). GPU memory too small for this scene."
         )

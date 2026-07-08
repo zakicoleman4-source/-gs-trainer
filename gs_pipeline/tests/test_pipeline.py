@@ -332,7 +332,7 @@ def test_claim_helpers_extract_id_and_name():
 
 
 def test_recover_stale_claims_marks_failed(tmp_job_root: Path, bundle_zip: Path):
-    """_recover_stale_claims marks non-terminal jobs as FAILED and unclaims."""
+    """_recover_stale_claims marks non-terminal jobs FAILED and quarantines them."""
     import shutil
     from gs_pipeline.trainer.watcher import (
         _recover_stale_claims, CLAIM_PREFIX, WatcherPaths,
@@ -373,11 +373,12 @@ def test_recover_stale_claims_marks_failed(tmp_job_root: Path, bundle_zip: Path)
     assert recovered_js.state is State.FAILED
     assert "interrupted" in recovered_js.error_msg.lower()
 
-    # Claimed zip should have been unclaimed.
+    # Claimed zip should have been quarantined to inbox/failed/, NOT re-inboxed
+    # (re-inboxing a poison bundle causes an auto-retrain crash loop, bug #7).
     assert not claimed_zip.exists()
-    unclaimed = list(paths.inbox.glob("scene*.zip"))
-    assert len(unclaimed) == 1
-    assert not unclaimed[0].name.startswith(CLAIM_PREFIX)
+    assert (paths.inbox / "failed" / "scene.zip").is_file()
+    top_level = list(paths.inbox.glob("scene*.zip"))  # non-recursive
+    assert top_level == []
 
 
 def test_recover_stale_claims_skips_terminal(tmp_job_root: Path, bundle_zip: Path):

@@ -145,7 +145,7 @@ def process_one_subprocess(
     with (log_dir / "runner.out").open("ab") as out_log, \
          (log_dir / "runner.err").open("ab") as err_log:
         proc = subprocess.Popen(cmd, stdout=out_log, stderr=err_log, env=env)
-        proc.wait()
+        _wait_with_heartbeat(proc, paths.logs)
     _log.info("trainer for job %s exited with code %s", job_id, proc.returncode)
     if proc.returncode != 0:
         # The subprocess may have died WITHOUT writing a terminal state.json —
@@ -237,13 +237,42 @@ def _recover_stale_claims(paths: WatcherPaths) -> int:
             js.status_msg = "failed"
         from gs_pipeline.trainer.job_state import write_state
         write_state(js, state_path)
-        _unclaim(claim_path, inbox)
+        # Quarantine (do NOT unclaim to a re-claimable name) — a bundle that
+        # crashed mid-training must not auto-reprocess into a restart loop (#7).
+        _quarantine(claim_path, inbox)
         recovered += 1
         _log.warning(
-            "Recovered stale job %s (was %s) — marked FAILED, unclaimed",
+            "Recovered stale job %s (was %s) — marked FAILED, quarantined to failed/",
             job_id, js.state.value if hasattr(js.state, 'value') else js.state,
         )
     return recovered
+
+
+def _quarantine(claim_path: Path, inbox: Path) -> Path:
+    """Move a crashed/interrupted bundle to ``inbox/failed/`` (dead-letter).
+
+    Renaming a poison bundle back to a claimable ``<name>.zip`` (as _unclaim
+    does) made the watcher re-claim and re-train it on the very next scan — a
+    crash that OOM-kills the container becomes an infinite restart loop that
+    permanently occupies the GPU (bug #7). The failed/ subdir is not matched by
+    ``_claim_next`` (its glob is non-recursive), so the bundle stays for the user
+    to inspect or resubmit deliberately, without auto-reprocessing.
+    """
+    failed_dir = Path(inbox) / "failed"
+    failed_dir.mkdir(parents=True, exist_ok=True)
+    original_name = _original_name(claim_path)
+    target = failed_dir / original_name
+    if target.exists():
+        i = 1
+        stem = Path(original_name).stem
+        while (failed_dir / f"{stem}_{i}.zip").exists():
+            i += 1
+        target = failed_dir / f"{stem}_{i}.zip"
+    try:
+        claim_path.rename(target)
+    except OSError as e:
+        _log.warning("Failed to quarantine %s: %s", claim_path, e)
+    return target
 
 
 def _unclaim(claim_path: Path, inbox: Path) -> None:
@@ -261,6 +290,23 @@ def _unclaim(claim_path: Path, inbox: Path) -> None:
         claim_path.rename(target)
     except OSError as e:
         _log.warning("Failed to unclaim %s: %s", claim_path, e)
+
+
+def _wait_with_heartbeat(proc, logs_dir, *, interval: float = 30.0) -> int:
+    """Wait for ``proc`` to exit, refreshing the worker heartbeat every
+    ``interval`` seconds while it runs.
+
+    ``process_one_subprocess`` used to call ``proc.wait()``, which blocks for the
+    entire multi-hour training. Meanwhile the run loop only writes the heartbeat
+    once per iteration, so the UI's 90s health check declared the worker dead for
+    the whole job (bug #6). Here we tick the heartbeat throughout the wait.
+    """
+    _write_worker_heartbeat(logs_dir)
+    while True:
+        try:
+            return proc.wait(timeout=interval)
+        except subprocess.TimeoutExpired:
+            _write_worker_heartbeat(logs_dir)
 
 
 def _write_worker_heartbeat(logs_dir: Path) -> None:

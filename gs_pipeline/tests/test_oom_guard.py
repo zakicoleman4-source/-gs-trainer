@@ -52,6 +52,18 @@ def test_is_cuda_oom_false_for_other_errors():
     assert not is_cuda_oom(RuntimeError("unrelated runtime failure"))
 
 
+def test_is_cuda_oom_recognises_recovery_exhausted():
+    """The trainer's in-loop-recovery-gave-up signal must trip the pipeline's
+    lower-resolution retry ladder (bug #5) — its message has no 'out of memory'
+    substring, so it must be matched by type."""
+    from gs_pipeline.trainer.oom_guard import OOMRecoveryExhausted
+    exc = OOMRecoveryExhausted(
+        "OOM recovery exhausted after 6 attempts (9,000 splats remaining). "
+        "GPU memory too small for this scene."
+    )
+    assert is_cuda_oom(exc)
+
+
 def test_is_cuda_oom_none_safe():
     assert not is_cuda_oom(None)  # type: ignore[arg-type]
 

@@ -72,3 +72,72 @@ def test_heartbeat_written_and_readable(tmp_path):
     assert worker_alive(logs) is None  # no heartbeat yet
     _write_worker_heartbeat(logs)
     assert worker_alive(logs) is True
+
+
+def test_wait_with_heartbeat_refreshes_during_long_job(tmp_path):
+    """The heartbeat must tick throughout the blocking subprocess wait, not just
+    once per run-loop iteration — otherwise the UI flags 'worker dead' for the
+    whole job (bug #6)."""
+    import subprocess
+    from gs_pipeline.trainer.watcher import _wait_with_heartbeat
+
+    class _FakeProc:
+        def __init__(self, timeouts: int):
+            self._left = timeouts
+            self.calls = 0
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            self.calls += 1
+            if self._left > 0:
+                self._left -= 1
+                raise subprocess.TimeoutExpired(cmd="trainer", timeout=timeout)
+            return 0
+
+    logs = tmp_path / "logs"
+    proc = _FakeProc(timeouts=3)
+    rc = _wait_with_heartbeat(proc, logs, interval=0.001)
+    assert rc == 0
+    assert proc.calls == 4  # 3 timeouts (each ticked heartbeat) + final success
+    assert (logs / "worker_heartbeat.txt").is_file()
+
+
+def test_recover_quarantines_crashed_bundle_instead_of_reinbox(tmp_path):
+    """A bundle that crashed mid-training must be dead-lettered to inbox/failed/,
+    NOT renamed back to a claimable name — else the watcher re-claims and
+    re-trains it forever (bug #7)."""
+    from gs_pipeline.trainer.watcher import (
+        _recover_stale_claims, _claim_next, CLAIM_PREFIX,
+    )
+    paths = _paths(tmp_path)
+    paths.inbox.mkdir(parents=True, exist_ok=True)
+    job_id = "deadbeef0007"
+    claim = paths.inbox / f"{CLAIM_PREFIX}{job_id}__scene.zip"
+    claim.write_bytes(b"PK\x03\x04poison")
+    js = new_job_state(job_id)
+    js.start_preflight()  # non-terminal — looks like a crash mid-run
+    write_state(js, state_path_for(paths.work, job_id))
+
+    n = _recover_stale_claims(paths)
+    assert n == 1
+    assert safe_read_state(state_path_for(paths.work, job_id)).state == State.FAILED
+    # Quarantined, not re-inboxed.
+    assert (paths.inbox / "failed" / "scene.zip").is_file()
+    assert not (paths.inbox / "scene.zip").exists()
+    # And the watcher will NOT auto-reclaim it.
+    assert _claim_next(paths.inbox, settle_seconds=0.0) is None
+
+
+def test_recover_unclaims_never_started_job_for_resubmission(tmp_path):
+    """A claim that never wrote state.json (died before starting) is genuinely
+    retryable — it goes back to the inbox, not the dead-letter."""
+    from gs_pipeline.trainer.watcher import _recover_stale_claims, CLAIM_PREFIX
+    paths = _paths(tmp_path)
+    paths.inbox.mkdir(parents=True, exist_ok=True)
+    claim = paths.inbox / f"{CLAIM_PREFIX}beadfeed0008__scene.zip"
+    claim.write_bytes(b"PK\x03\x04fake")
+    # No state.json written.
+    n = _recover_stale_claims(paths)
+    assert n == 1
+    assert (paths.inbox / "scene.zip").is_file()  # back in inbox for retry
+    assert not (paths.inbox / "failed").exists()

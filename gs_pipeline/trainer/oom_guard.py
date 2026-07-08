@@ -38,19 +38,26 @@ T = TypeVar("T")
 # CUDA OOM detection / cleanup (torch-optional)
 # ---------------------------------------------------------------------------
 
+class OOMRecoveryExhausted(RuntimeError):
+    """Raised when in-loop OOM recovery (splat pruning) can no longer keep the
+    scene resident. Signals the pipeline to retry the whole job at lower
+    resolution — so it must be recognised by :func:`is_cuda_oom`."""
+
+
 def is_cuda_oom(exc: BaseException) -> bool:
     """Return True if ``exc`` looks like a CUDA out-of-memory error.
 
     Detection is by class name and message substring so this module doesn't
     have to import torch. Matches:
       - ``torch.cuda.OutOfMemoryError`` (class name ``OutOfMemoryError``)
+      - :class:`OOMRecoveryExhausted` (in-loop recovery gave up — retry lower res)
       - older torch versions' ``RuntimeError`` with "CUDA out of memory" text
       - cuBLAS/cuDNN OOMs that surface as ``RuntimeError`` with "out of memory"
     """
     if exc is None:
         return False
     name = type(exc).__name__
-    if name == "OutOfMemoryError":
+    if name in ("OutOfMemoryError", "OOMRecoveryExhausted"):
         return True
     msg = str(exc).lower()
     return "out of memory" in msg or "cuda oom" in msg
