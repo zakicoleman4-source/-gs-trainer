@@ -26,3 +26,6 @@ dist/
 .vscode/
 *.swp
 *.swo
+
+# Timeline demo generated sample (regenerate with make_sample.py)
+gs_pipeline/timeline/demo/sample_site/

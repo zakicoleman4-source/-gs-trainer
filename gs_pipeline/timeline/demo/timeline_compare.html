@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>GS Timeline — compare two dates</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0b0d10; color: #e8eaed;
+    font: 13px/1.4 -apple-system, Segoe UI, Roboto, sans-serif; overflow: hidden; }
+  #bar { position: fixed; top: 0; left: 0; right: 0; height: 46px; z-index: 10;
+    display: flex; align-items: center; gap: 12px; padding: 0 14px;
+    background: #14171c; border-bottom: 1px solid #262b33; }
+  #bar b { font-weight: 600; letter-spacing: .2px; }
+  #bar .spacer { flex: 1; }
+  #bar label { color: #aeb4bd; cursor: pointer; }
+  #bar input[type=file] { display: none; }
+  #bar .btn { background: #232a33; border: 1px solid #333b45; color: #e8eaed;
+    padding: 5px 10px; border-radius: 6px; cursor: pointer; }
+  #bar .btn:hover { background: #2b333d; }
+  #bar .hint { color: #6b7280; }
+  #stage { position: absolute; top: 46px; bottom: 0; left: 0; right: 0; display: flex; }
+  .pane { position: relative; flex: 1; min-width: 0; }
+  .pane + .pane { border-left: 1px solid #262b33; }
+  .pane canvas { width: 100%; height: 100%; display: block; }
+  .tag { position: absolute; top: 10px; left: 10px; padding: 3px 9px; border-radius: 6px;
+    background: rgba(10,12,15,.72); border: 1px solid #2b333d; font-weight: 600; }
+  .tag small { color: #8b94a0; font-weight: 400; }
+  .drop { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #5a6472; text-align: center; pointer-events: none; padding: 24px; }
+  .drop.hide { display: none; }
+  .dragover { outline: 2px dashed #4b93ff; outline-offset: -8px; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <b>GS Timeline</b>
+  <span class="hint">drag a <code>scene.ply</code> onto each side · drag to orbit · scroll to zoom · both views stay in sync</span>
+  <span class="spacer"></span>
+  <label class="btn" for="manifest">Load site.json</label>
+  <input id="manifest" type="file" accept=".json" />
+  <span id="picker"></span>
+</div>
+<div id="stage">
+  <div class="pane" data-side="A">
+    <canvas></canvas>
+    <div class="tag" data-tag>Date A <small>— drop scene.ply</small></div>
+    <div class="drop" data-drop>Drop <b>scene.ply</b> here<br>(date A)</div>
+  </div>
+  <div class="pane" data-side="B">
+    <canvas></canvas>
+    <div class="tag" data-tag>Date B <small>— drop scene.ply</small></div>
+    <div class="drop" data-drop>Drop <b>scene.ply</b> here<br>(date B)</div>
+  </div>
+</div>
+<script>
+"use strict";
+const SH_C0 = 0.2820947917738781;
+// Shared orbit camera — both panes render the same view so dates are comparable.
+const cam = { yaw: 0.6, pitch: -0.35, dist: 6, target: [0, 0, 0] };
+// A shared reference offset keeps both epochs in one small-coordinate frame:
+// world = local + world_offset; we render (local + world_offset - refOffset).
+let refOffset = null;
+
+function sigmoid(x) { return 1 / (1 + Math.exp(-x)); }
+
+// ---- minimal binary INRIA .ply parser -> {positions:Float32Array, colors:Uint8Array, n} ----
+const TYPE_SIZE = { char:1, uchar:1, int8:1, uint8:1, short:2, ushort:2, int16:2, uint16:2,
+  int:4, uint:4, int32:4, uint32:4, float:4, float32:4, double:8, float64:8 };
+function readScalar(dv, off, type, le) {
+  switch (type) {
+    case 'float': case 'float32': return dv.getFloat32(off, le);
+    case 'double': case 'float64': return dv.getFloat64(off, le);
+    case 'uchar': case 'uint8': return dv.getUint8(off);
+    case 'char': case 'int8': return dv.getInt8(off);
+    case 'ushort': case 'uint16': return dv.getUint16(off, le);
+    case 'short': case 'int16': return dv.getInt16(off, le);
+    case 'uint': case 'uint32': return dv.getUint32(off, le);
+    case 'int': case 'int32': return dv.getInt32(off, le);
+    default: throw new Error('unsupported ply type ' + type);
+  }
+}
+function parsePly(buf) {
+  const bytes = new Uint8Array(buf);
+  // find "end_header\n"
+  let hdrEnd = -1;
+  const needle = 'end_header';
+  let ascii = '';
+  for (let i = 0; i < Math.min(bytes.length, 1 << 16); i++) ascii += String.fromCharCode(bytes[i]);
+  const idx = ascii.indexOf(needle);
+  if (idx < 0) throw new Error('not a ply (no end_header)');
+  hdrEnd = idx + needle.length;
+  while (bytes[hdrEnd] === 0x0d || bytes[hdrEnd] === 0x0a) hdrEnd++;
+  const header = ascii.slice(0, idx).split('\n');
+  let le = true, count = 0;
+  const props = []; // {name, type, offset}
+  let rec = 0;
+  for (const raw of header) {
+    const line = raw.trim();
+    if (line.startsWith('format')) le = !line.includes('big_endian');
+    else if (line.startsWith('element vertex')) count = parseInt(line.split(/\s+/)[2], 10);
+    else if (line.startsWith('property')) {
+      const p = line.split(/\s+/); // property <type> <name>
+      const type = p[1], name = p[2];
+      props.push({ name, type, offset: rec });
+      rec += TYPE_SIZE[type] || 4;
+    }
+  }
+  const by = {}; props.forEach(p => by[p.name] = p);
+  const need = ['x','y','z','f_dc_0','f_dc_1','f_dc_2'];
+  for (const k of need) if (!by[k]) throw new Error('ply missing property ' + k);
+  const dv = new DataView(buf, hdrEnd);
+  const positions = new Float32Array(count * 3);
+  const colors = new Uint8Array(count * 3);
+  const hasOpacity = !!by['opacity'];
+  for (let i = 0; i < count; i++) {
+    const base = i * rec;
+    positions[i*3+0] = readScalar(dv, base + by.x.offset, by.x.type, le);
+    positions[i*3+1] = readScalar(dv, base + by.y.offset, by.y.type, le);
+    positions[i*3+2] = readScalar(dv, base + by.z.offset, by.z.type, le);
+    let a = 1;
+    if (hasOpacity) a = sigmoid(readScalar(dv, base + by.opacity.offset, by.opacity.type, le));
+    for (let c = 0; c < 3; c++) {
+      const fdc = readScalar(dv, base + by['f_dc_'+c].offset, by['f_dc_'+c].type, le);
+      let v = 0.5 + SH_C0 * fdc;         // SH DC -> linear RGB
+      v = v < 0 ? 0 : v > 1 ? 1 : v;
+      colors[i*3+c] = Math.round(v * 255 * (0.35 + 0.65 * a)); // dim near-transparent splats
+    }
+  }
+  return { positions, colors, n: count };
+}
+
+// ---- tiny mat4 ----
+const M = {
+  persp(fov, asp, near, far) {
+    const f = 1 / Math.tan(fov/2), nf = 1/(near-far);
+    return [f/asp,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0];
+  },
+  mul(a,b){const o=new Array(16);for(let r=0;r<4;r++)for(let c=0;c<4;c++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}return o;},
+  lookAt(eye,ctr,up){
+    const z=norm(sub(eye,ctr)), x=norm(cross(up,z)), y=cross(z,x);
+    return [x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+            -dot(x,eye),-dot(y,eye),-dot(z,eye),1];
+  }
+};
+const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const norm=a=>{const l=Math.hypot(a[0],a[1],a[2])||1;return[a[0]/l,a[1]/l,a[2]/l];};
+
+const VS = `attribute vec3 a_pos; attribute vec3 a_col; uniform mat4 u_mvp;
+uniform float u_size; varying vec3 v_col;
+void main(){ gl_Position = u_mvp * vec4(a_pos,1.0);
+  gl_PointSize = clamp(u_size / gl_Position.w, 1.0, 12.0); v_col = a_col; }`;
+const FS = `precision mediump float; varying vec3 v_col;
+void main(){ vec2 d = gl_PointCoord - vec2(0.5); if(dot(d,d) > 0.25) discard;
+  gl_FragColor = vec4(v_col, 1.0); }`;
+
+function makePane(pane) {
+  const canvas = pane.querySelector('canvas');
+  const gl = canvas.getContext('webgl', { antialias: true });
+  const prog = gl.createProgram();
+  for (const [t, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, FS]]) {
+    const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(prog, s);
+  }
+  gl.linkProgram(prog); gl.useProgram(prog);
+  const posBuf = gl.createBuffer(), colBuf = gl.createBuffer();
+  const loc = { pos: gl.getAttribLocation(prog,'a_pos'), col: gl.getAttribLocation(prog,'a_col'),
+    mvp: gl.getUniformLocation(prog,'u_mvp'), size: gl.getUniformLocation(prog,'u_size') };
+  gl.clearColor(0.043, 0.051, 0.063, 1);
+  gl.enable(gl.DEPTH_TEST);
+  const state = { gl, prog, posBuf, colBuf, loc, n: 0, offset: [0,0,0] };
+  pane._state = state;
+  return state;
+}
+function upload(state, parsed, worldOffset) {
+  const { gl, posBuf, colBuf } = state;
+  gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, parsed.positions, gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+  const f = new Float32Array(parsed.colors.length);
+  for (let i = 0; i < f.length; i++) f[i] = parsed.colors[i] / 255;
+  gl.bufferData(gl.ARRAY_BUFFER, f, gl.STATIC_DRAW);
+  state.n = parsed.n;
+  state.offset = worldOffset || [0,0,0];
+  if (refOffset === null) refOffset = state.offset.slice();
+  fitCamera(parsed, state.offset);
+}
+function fitCamera(parsed, off) {
+  // Center the orbit target on the loaded cloud (in the shared frame).
+  let cx=0, cy=0, cz=0, n=parsed.n || 1, step=Math.max(1, Math.floor(n/50000));
+  let cnt=0;
+  for (let i=0;i<n;i+=step){ cx+=parsed.positions[i*3]; cy+=parsed.positions[i*3+1]; cz+=parsed.positions[i*3+2]; cnt++; }
+  cx/=cnt; cy/=cnt; cz/=cnt;
+  const dx=(off[0]-refOffset[0]), dy=(off[1]-refOffset[1]), dz=(off[2]-refOffset[2]);
+  cam.target = [cx+dx, cy+dy, cz+dz];
+  // rough radius
+  let r=0; for (let i=0;i<n;i+=step){ const px=parsed.positions[i*3]-cx, py=parsed.positions[i*3+1]-cy, pz=parsed.positions[i*3+2]-cz; r=Math.max(r,Math.hypot(px,py,pz)); }
+  cam.dist = Math.max(1.5, r * 2.2);
+}
+function render(state, w, h) {
+  const { gl, loc } = state;
+  gl.viewport(0, 0, w, h);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  if (!state.n) return;
+  const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  const eye = [ cam.target[0] + cam.dist*cp*sy, cam.target[1] + cam.dist*sp, cam.target[2] + cam.dist*cp*cy ];
+  const view = M.lookAt(eye, cam.target, [0,1,0]);
+  const proj = M.persp(1.05, w/h, 0.05, 1e6);
+  // per-epoch world placement: translate by (offset - refOffset)
+  const d = [ state.offset[0]-refOffset[0], state.offset[1]-refOffset[1], state.offset[2]-refOffset[2] ];
+  const model = [1,0,0,0, 0,1,0,0, 0,0,1,0, d[0],d[1],d[2],1];
+  const mvp = M.mul(proj, M.mul(view, model));
+  gl.useProgram(state.prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, state.posBuf); gl.enableVertexAttribArray(loc.pos);
+  gl.vertexAttribPointer(loc.pos, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, state.colBuf); gl.enableVertexAttribArray(loc.col);
+  gl.vertexAttribPointer(loc.col, 3, gl.FLOAT, false, 0, 0);
+  gl.uniformMatrix4fv(loc.mvp, false, new Float32Array(mvp));
+  gl.uniform1f(loc.size, 900.0);
+  gl.drawArrays(gl.POINTS, 0, state.n);
+}
+
+const panes = Array.from(document.querySelectorAll('.pane')).map(p => ({ el: p, state: makePane(p) }));
+function resize() {
+  for (const { el } of panes) {
+    const c = el.querySelector('canvas'), r = el.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio||1);
+    c.width = Math.max(1, r.width*dpr); c.height = Math.max(1, r.height*dpr);
+  }
+}
+window.addEventListener('resize', resize); resize();
+function frame() {
+  for (const { el, state } of panes) {
+    const c = el.querySelector('canvas');
+    render(state, c.width, c.height);
+  }
+  requestAnimationFrame(frame);
+}
+frame();
+
+// ---- shared orbit controls (dragging either pane moves both) ----
+let drag = null;
+for (const { el } of panes) {
+  const c = el.querySelector('canvas');
+  c.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY }; c.setPointerCapture(e.pointerId); });
+  c.addEventListener('pointermove', e => {
+    if (!drag) return;
+    cam.yaw   -= (e.clientX - drag.x) * 0.005;
+    cam.pitch  = Math.max(-1.5, Math.min(1.5, cam.pitch - (e.clientY - drag.y) * 0.005));
+    drag = { x: e.clientX, y: e.clientY };
+  });
+  c.addEventListener('pointerup', () => drag = null);
+  c.addEventListener('wheel', e => { e.preventDefault(); cam.dist *= Math.exp(e.deltaY * 0.001); }, { passive: false });
+}
+
+// ---- loading: drag-drop per pane, and site.json manifest ----
+function fmtCount(c) {
+  if (!c) return '';
+  if (c >= 1e6) return (c/1e6).toFixed(1) + 'M splats';
+  if (c >= 1e3) return (c/1e3).toFixed(0) + 'K splats';
+  return c + ' splats';
+}
+function setTag(el, date, count) {
+  const t = el.querySelector('[data-tag]');
+  t.innerHTML = date + (count ? ` <small>${fmtCount(count)}</small>` : '');
+  el.querySelector('[data-drop]').classList.add('hide');
+}
+async function loadIntoPane(paneObj, buffer, date, worldOffset, count) {
+  const parsed = parsePly(buffer);
+  upload(paneObj.state, parsed, worldOffset);
+  setTag(paneObj.el, date || 'loaded', count || parsed.n);
+}
+for (const paneObj of panes) {
+  const el = paneObj.el;
+  el.addEventListener('dragover', e => { e.preventDefault(); el.classList.add('dragover'); });
+  el.addEventListener('dragleave', () => el.classList.remove('dragover'));
+  el.addEventListener('drop', async e => {
+    e.preventDefault(); el.classList.remove('dragover');
+    const file = e.dataTransfer.files[0]; if (!file) return;
+    const buf = await file.arrayBuffer();
+    await loadIntoPane(paneObj, buf, file.name.replace(/\.ply$/i,''), null, 0);
+  });
+}
+// site.json: pick two epochs from a manifest, fetch their (relative) plys.
+// `base` is the directory the manifest lives in, so ply paths resolve against it.
+function buildManifestUI(manifest, base) {
+  const epochs = manifest.epochs || [];
+  const picker = document.getElementById('picker');
+  const mk = (side, def) => {
+    const s = document.createElement('select');
+    epochs.forEach((ep, i) => { const o = document.createElement('option'); o.value = i; o.textContent = side + ': ' + ep.date; if (i===def) o.selected = true; s.appendChild(o); });
+    return s;
+  };
+  picker.innerHTML = ''; picker.append(' ', mk('A', 0), ' ', mk('B', Math.min(1, epochs.length-1)));
+  const [selA, selB] = picker.querySelectorAll('select');
+  async function apply() {
+    for (const [sel, paneObj] of [[selA, panes[0]], [selB, panes[1]]]) {
+      const ep = epochs[+sel.value]; if (!ep) continue;
+      try {
+        const res = await fetch(base + ep.ply);
+        await loadIntoPane(paneObj, await res.arrayBuffer(), ep.date, ep.world_offset, ep.splat_count);
+      } catch (err) {
+        paneObj.el.querySelector('[data-drop]').textContent = 'could not fetch ' + ep.ply + ' (serve the site dir over http)';
+      }
+    }
+  }
+  selA.onchange = apply; selB.onchange = apply; apply();
+}
+// From a file input (plys must then be reachable relative to the page).
+document.getElementById('manifest').addEventListener('change', async e => {
+  const file = e.target.files[0]; if (!file) return;
+  buildManifestUI(JSON.parse(await file.text()), '');
+});
+// From ?site=<url> — fetch the manifest and resolve plys relative to it.
+(async function initFromQuery() {
+  const url = new URLSearchParams(location.search).get('site');
+  if (!url) return;
+  try {
+    const res = await fetch(url);
+    const manifest = await res.json();
+    const base = url.includes('/') ? url.slice(0, url.lastIndexOf('/') + 1) : '';
+    buildManifestUI(manifest, base);
+  } catch (err) { console.error('failed to load site manifest', err); }
+})();
+</script>
+</body>
+</html>
