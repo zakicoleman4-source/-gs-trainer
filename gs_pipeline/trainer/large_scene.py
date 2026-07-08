@@ -161,6 +161,19 @@ def merge_block_plys(
 # Main orchestrator
 # ---------------------------------------------------------------------------
 
+def _completed_block_ply(block_outbox: Path):
+    """Return this block's finished ``scene.ply`` if a prior run already trained
+    it (for resume), else ``None``. ``train`` writes ``scene.ply`` only at the
+    very end, so its presence (non-empty) means the block completed."""
+    p = Path(block_outbox) / "scene.ply"
+    try:
+        if p.is_file() and p.stat().st_size > 0:
+            return p
+    except OSError:
+        pass
+    return None
+
+
 def run_large_scene(
     *,
     scene,               # ParsedScene (K matrices already pre-scaled by pipeline.py)
@@ -236,6 +249,19 @@ def run_large_scene(
         block_work_dir.mkdir(parents=True, exist_ok=True)
         block_outbox = block_work_dir / "out"
         block_outbox.mkdir(exist_ok=True)
+
+        # Resume: a city job can span days; if a prior run already trained this
+        # block (its scene.ply exists — train() writes it only at the very end),
+        # reuse it instead of retraining from scratch after a crash/restart.
+        _done_ply = _completed_block_ply(block_outbox)
+        if _done_ply is not None:
+            _log.info(
+                "Block %d/%d already trained — resuming (skip)",
+                block_idx + 1, len(blocks),
+            )
+            block_plys.append(_done_ply)
+            block_bounds.append((block.tight_min, block.tight_max))
+            continue
 
         sub_scene = subset_scene(scene, block.camera_indices)
         sub_cloud = subset_cloud(init_cloud, block.point_mask)

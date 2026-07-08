@@ -17,7 +17,19 @@ from gs_pipeline.trainer.export_ply import (
     read_inria_ply,
     write_inria_ply,
 )
-from gs_pipeline.trainer.large_scene import merge_block_plys
+from gs_pipeline.trainer.large_scene import merge_block_plys, _completed_block_ply
+
+
+def test_completed_block_ply_detects_resume(tmp_path: Path):
+    """Block resume: a finished block (non-empty scene.ply) is detected so a
+    city job that crashed partway doesn't retrain completed blocks."""
+    outbox = tmp_path / "block_00" / "out"
+    outbox.mkdir(parents=True)
+    assert _completed_block_ply(outbox) is None            # not trained yet
+    (outbox / "scene.ply").write_bytes(b"")                # empty = not finished
+    assert _completed_block_ply(outbox) is None
+    (outbox / "scene.ply").write_bytes(b"ply\n...data...")  # non-empty = done
+    assert _completed_block_ply(outbox) == outbox / "scene.ply"
 
 
 # ---------------------------------------------------------------------------

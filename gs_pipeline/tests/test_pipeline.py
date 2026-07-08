@@ -331,6 +331,22 @@ def test_claim_helpers_extract_id_and_name():
     assert _original_name(claim) == "my_scene.zip"
 
 
+def test_select_trainer_routes_large_scene_to_block_training():
+    """Large MCMC scenes must route to run_large_scene — the routing was
+    documented but never wired, so city/drone bundles trained monolithically."""
+    from gs_pipeline.trainer.pipeline import _select_trainer, _default_train_fn
+    from gs_pipeline.trainer.large_scene import run_large_scene
+
+    # >= 500 cameras (mcmc) -> block training.
+    assert _select_trainer(train_fn=None, backend="mcmc", n_cameras=600) is run_large_scene
+    # < 500 -> single-scene trainer.
+    assert _select_trainer(train_fn=None, backend="mcmc", n_cameras=100) is _default_train_fn
+    # An injected train_fn (test mode) always wins, even for a huge scene.
+    def _stub(**k):
+        return None
+    assert _select_trainer(train_fn=_stub, backend="mcmc", n_cameras=5000) is _stub
+
+
 def test_recover_stale_claims_marks_failed(tmp_job_root: Path, bundle_zip: Path):
     """_recover_stale_claims marks non-terminal jobs FAILED and quarantines them."""
     import shutil

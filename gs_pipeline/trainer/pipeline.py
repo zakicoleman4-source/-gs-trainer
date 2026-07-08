@@ -87,6 +87,31 @@ def _default_train_fn(**kwargs) -> OutputsSnapshot:
     return train(**kwargs)
 
 
+def _select_trainer(*, train_fn, backend, n_cameras):
+    """Choose the training callable for a job.
+
+    Precedence:
+      1. An injected ``train_fn`` (test mode) always wins — the standard path,
+         regardless of camera count.
+      2. A large MCMC scene (>= partition threshold) routes to block training
+         (``run_large_scene``) — the city/drone path. Previously this routing was
+         documented but never wired, so 3000-camera bundles trained monolithically
+         and either OOM-degraded or produced a badly under-resolved scene.
+      3. Scaffold backend uses its own trainer (no block partitioning yet).
+      4. Otherwise the single-scene MCMC trainer.
+    """
+    if train_fn is not None:
+        return train_fn
+    from gs_pipeline.trainer.scene_partition import should_partition
+    if backend != "scaffold" and should_partition(n_cameras):
+        from gs_pipeline.trainer.large_scene import run_large_scene
+        return run_large_scene
+    if backend == "scaffold":
+        from gs_pipeline.trainer.train_scaffold import train as _scaffold_train
+        return _scaffold_train
+    return _default_train_fn
+
+
 # ---------------------------------------------------------------------------
 # Public entrypoint
 # ---------------------------------------------------------------------------
@@ -223,20 +248,23 @@ def run_job(
 
         # OOM retry ladder: try training, on CUDA OOM reduce resolution and retry.
         # Up to 4 attempts: full → 75% → 56% → 42% resolution. Never crash.
-        # Block partitioning is NOT used for interior scenes (kitchen/den/street) —
-        # it's reserved for future city-scale support.
+        # Large scenes (>= partition threshold) route to block training; interior
+        # scenes (kitchen/den/street) take the single-scene path.
         from gs_pipeline.trainer.oom_guard import is_cuda_oom, clear_cuda_cache
+        from gs_pipeline.trainer.scene_partition import should_partition
+
+        if train_fn is None and _backend != "scaffold" and should_partition(len(scene)):
+            _log.info(
+                "Large scene: %d cameras >= partition threshold — using block training",
+                len(scene),
+            )
 
         _max_oom_retries = 4
         for _oom_attempt in range(_max_oom_retries):
             try:
-                if train_fn is not None:
-                    trainer = train_fn
-                elif _backend == "scaffold":
-                    from gs_pipeline.trainer.train_scaffold import train as _scaffold_train
-                    trainer = _scaffold_train
-                else:
-                    trainer = _default_train_fn
+                trainer = _select_trainer(
+                    train_fn=train_fn, backend=_backend, n_cameras=len(scene),
+                )
                 outputs = trainer(
                     scene=scene, init_cloud=init_cloud, budget=budget,
                     config=_cfg, job_state=js, job_state_path=state_path,
