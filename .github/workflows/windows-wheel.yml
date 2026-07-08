@@ -23,6 +23,14 @@ on:
       arch_list:
         description: "CUDA arches to compile for (TORCH_CUDA_ARCH_LIST)"
         default: "7.0;7.5;8.0;8.6;8.9;9.0"
+  # Auto-run on this branch so the wheel build validates without the workflow
+  # needing to be on the default branch first (workflow_dispatch only shows the
+  # Run button once the file is on main). Scoped to packaging changes.
+  push:
+    branches: ["feat/native-packaging"]
+    paths:
+      - ".github/workflows/windows-wheel.yml"
+      - "packaging/**"
 
 jobs:
   build-wheel:
@@ -31,9 +39,11 @@ jobs:
       PYTHON_VERSION: "3.11"
       TORCH_VERSION: "2.4.1"
       CUDA_VERSION: "12.4.1"
+      GSPLAT_VERSION: ${{ github.event.inputs.gsplat_version || '1.4.0' }}
       # gsplat compiles all listed SM arches into the wheel so one binary covers
-      # Turing..Hopper. Matches CLAUDE.md's TORCH_CUDA_ARCH_LIST.
-      TORCH_CUDA_ARCH_LIST: ${{ github.event.inputs.arch_list }}
+      # Turing..Hopper. Matches CLAUDE.md's TORCH_CUDA_ARCH_LIST. Falls back to a
+      # default on push events (where dispatch inputs are empty).
+      TORCH_CUDA_ARCH_LIST: ${{ github.event.inputs.arch_list || '7.0;7.5;8.0;8.6;8.9;9.0' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -70,7 +80,7 @@ jobs:
           MAX_JOBS: "4"
         run: |
           set TORCH_CUDA_ARCH_LIST=%TORCH_CUDA_ARCH_LIST%
-          python -m pip wheel "gsplat==${{ github.event.inputs.gsplat_version }}" --no-deps --no-build-isolation -w dist
+          python -m pip wheel "gsplat==%GSPLAT_VERSION%" --no-deps --no-build-isolation -w dist
 
       - name: List built wheels
         shell: cmd
