@@ -169,11 +169,14 @@ Pipeline saves `scene_unfiltered.ply` as backup before overwriting `scene.ply`.
 All filter params live under `filter:` and `fisher_prune:` in `config.yaml`.
 scipy is required for SOR on large scenes — it is in `requirements-cpu.txt` (≥ 1.12).
 
-### Taming 3DGS (`taming:` in config.yaml)
-After `taming.start_frac` (default 50%) of training, the opacity activation switches
-from `sigmoid(x)` to `abs(x).clamp(0, 1)`. This forces low-opacity Gaussians to either
-contribute or be pruned — eliminates hazy "Milky Way" artifacts seen with MCMC in
-indoor/uniform-background scenes. Controlled by `taming.enabled` (default true).
+### Taming 3DGS (`taming:` in config.yaml) — DISABLED (no-op)
+Previously, after `taming.start_frac` the render opacity switched from `sigmoid(x)`
+to `abs(x).clamp(0, 1)`. But export/eval/filter/regularizer all use `sigmoid`, so
+past the midpoint the shipped/measured model differed from the optimized one (and
+clamped values stopped learning). The switch is **retired**: opacity always renders
+as `sigmoid` via `_render_opacity`. `taming.enabled` defaults **false** and is a
+no-op kept only for config back-compat. Floater control remains via `opacity_reg`,
+`prune_opa`, and the post-training `filter_splats` chain.
 
 ## VRAM class → max_image_side table (budget.py `_VRAM_IMAGE_SIDE_TABLE`)
 | VRAM      | max_image_side |
@@ -280,13 +283,16 @@ Gaussian initialization starts gray and needs extra iterations to converge on ap
 ## Mask support (added 2026-05-26, commit 2cd4d5a)
 
 `export_for_splat.py` now exports per-camera masks from the Metashape chunk into
-`masks/` inside the bundle zip (white=excluded, black=keep — Metashape convention).
+`masks/` inside the bundle zip. **Convention: white(255)=valid/kept, black(0)=
+excluded** — Metashape masks derive from the image alpha channel (opaque subject
+is kept). (Corrected: earlier code/docs said white=excluded and inverted the mask,
+which trained the background and deleted the subject.)
 
 Pipeline flow:
 - `pipeline.py` detects `masks/` dir in bundle, passes `masks_dir` to `parse_cameras_xml()`
 - `ParsedScene.mask_paths` — list parallel to `image_labels`, `None` for cameras without mask
-- `train_mcmc.py` loads each camera's mask as a validity tensor (inverted: 1=keep, 0=excluded),
-  zeroes masked pixels in `pred` and `target_img` before computing L1 + SSIM loss
+- `train_mcmc.py` loads each camera's mask as a validity tensor (`valid = arr`: 1=keep,
+  0=excluded), zeroes masked pixels in `pred` and `target_img` before L1 + SSIM loss
 - Masked regions contribute zero gradient → Gaussians don't form in excluded areas
 
 `optimizeCameras()` also now runs automatically before every bundle export (fisheye-aware:
@@ -351,6 +357,43 @@ warning when `< 5_000` pts/cam, surfaced on the preflight screen.
 - Scans `work/*/state.json` on every page load; if a running job is found and
   the session has no job_id, jumps straight to the training dashboard.
 - Fixes blank upload screen when a bundle is dropped directly into the inbox.
+
+### DONE (2026-07-08, branch feat/critical-fixes)
+
+**Critical + robustness fixes** ✅
+- **Mask polarity** (`train_mcmc._load_valid_mask`): was `1-arr` (inverted) —
+  trained background, deleted subject. Metashape masks are alpha-derived
+  (white=keep); now `valid = arr`.
+- **Taming opacity mismatch**: render used `abs().clamp` while export/eval/filter
+  used `sigmoid` → shipped ≠ optimized model past 50%. Retired to `sigmoid`-always
+  (`_render_opacity`); `taming.enabled` default false / no-op.
+- **Georef offset** (`pipeline` + `OutputsSnapshot.world_offset`): centering was
+  never recorded → output in a silently shifted frame. Now recorded in
+  report.json (`world = local + world_offset`); also the timeline alignment key.
+- **UI re-attach** (`app._find_attachable_job`): terminal/queued/resuming jobs now
+  re-surface after a session reset instead of dropping the client on home.
+- **Block up-axis crop** (`scene_partition`): tight up-bound used camera altitude
+  → constant-altitude drone grids merged to empty. Uses scene vertical extent.
+- **OOM ladder** (`OOMRecoveryExhausted`): typed so `is_cuda_oom` retries at lower
+  res instead of failing the job.
+- **Worker heartbeat** (`_wait_with_heartbeat`): ticks during the blocking job so
+  the UI stops false-flagging "worker dead".
+- **Crash-loop** (`_quarantine`): poison bundles go to `inbox/failed/`, not
+  re-claimed forever.
+- **Forward-compat state reads**: `from_dict` filters unknown nested keys.
+- **Divergence bar**: `_should_abort_divergence` honors `config.divergence_min_psnr`.
+
+**City Phase 1** ✅ `pipeline._select_trainer` — large MCMC scenes (>= partition
+threshold) now actually route to `run_large_scene` (was never wired); block resume
+skips already-trained blocks. Follow-up: per-block image-cache eviction.
+
+**Timeline (multi-epoch compare)** ✅ `gs_pipeline/timeline/` — `site_manifest.py`
+(build/read a dated-epoch manifest, carries `world_offset`) + standalone WebGL
+split-screen `demo/timeline_compare.html`. No 4D, no Potree yet.
+
+Still open: bug-hunt #11 (budget `downscale_factor` MIN-vs-MAX display semantics);
+GPU benchmark validation (Mill19/MatrixCity) — needs a GPU box + a COLMAP→bundle
+loader.
 
 ### Other pending
 - UI: filter comparison view (let user choose filter level and download)
