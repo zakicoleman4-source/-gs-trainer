@@ -264,26 +264,28 @@ def test_auto_adjust_depth_reg_normal_density_unchanged():
 # Taming 3DGS config
 # ---------------------------------------------------------------------------
 
-def test_taming_opacity_enabled_by_default():
-    """Taming is on by default — abs().clamp() activates at 50% of training."""
+def test_taming_opacity_off_by_default():
+    """Taming abs().clamp() is a disabled no-op — opacity always renders sigmoid
+    to match export/eval/filter (mismatched-model bug)."""
     cfg = TrainerConfig()
-    assert cfg.taming_opacity_enabled is True
-    assert cfg.taming_start_frac == 0.5
+    assert cfg.taming_opacity_enabled is False
 
 
-def test_taming_loads_from_yaml():
+def test_taming_off_in_shipped_yaml():
     cfg_path = Path(__file__).resolve().parent.parent / "trainer" / "config.yaml"
     cfg = load_trainer_config(cfg_path)
-    assert cfg.taming_opacity_enabled is True
-    assert cfg.taming_start_frac == pytest.approx(0.5)
-
-
-def test_taming_can_be_disabled_via_yaml(tmp_path: Path):
-    src = (Path(__file__).resolve().parent.parent / "trainer" / "config.yaml").read_text()
-    mutated = tmp_path / "cfg.yaml"
-    mutated.write_text(src + "\ntaming:\n  enabled: false\n", encoding="utf-8")
-    cfg = load_trainer_config(mutated)
     assert cfg.taming_opacity_enabled is False
+
+
+def test_render_opacity_ignores_taming_flag_even_if_forced_on(tmp_path: Path):
+    """Even a config that force-enables taming must not change render opacity —
+    the switch is fully retired, not merely defaulted off."""
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from gs_pipeline.trainer.train_mcmc import _render_opacity
+    o = torch.randn(64) * 3.0
+    cfg = SimpleNamespace(taming_opacity_enabled=True, taming_start_frac=0.5, iterations=100)
+    assert torch.allclose(_render_opacity(o, 99, cfg), torch.sigmoid(o), atol=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -321,10 +323,14 @@ def test_fisher_prune_can_be_enabled_via_yaml(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 def _make_mask_png(path: Path, w: int, h: int) -> None:
-    """Write a Metashape-style mask (white=excluded, black=keep)."""
+    """Write a Metashape-style mask (white=keep/valid, black=excluded).
+
+    Metashape masks come from the image alpha channel (opaque subject = kept),
+    so white (255) is the valid region and black (0) is masked out.
+    """
     from PIL import Image
     arr = np.zeros((h, w), dtype=np.uint8)
-    arr[: h // 2, :] = 255  # top half excluded
+    arr[: h // 2, :] = 255  # top half white = kept/valid
     Image.fromarray(arr, mode="L").save(path)
 
 
@@ -349,9 +355,30 @@ def test_load_valid_mask_pinned_to_target_resolution(tmp_path: Path):
 
     assert valid is not None
     assert tuple(valid.shape) == (target_h, target_w, 1)
-    # Inverted convention: top half (excluded → white) must be ~0, bottom ~1.
-    assert float(valid[: target_h // 2].mean()) < 0.1
-    assert float(valid[target_h // 2 + 1 :].mean()) > 0.9
+    # white=keep: top half (white) must be valid ~1, bottom (black) ~0.
+    assert float(valid[: target_h // 2].mean()) > 0.9
+    assert float(valid[target_h // 2 + 1 :].mean()) < 0.1
+
+
+def test_render_opacity_matches_downstream_sigmoid_across_taming_boundary():
+    """The opacity the trainer renders with must equal the opacity every
+    downstream consumer applies to the stored parameter (sigmoid) — export
+    (viewers sigmoid the logit), holdout eval, the opacity filter, and the
+    opacity regularizer all use sigmoid. A per-step activation switch (the old
+    taming abs().clamp()) would ship/evaluate a different model than was trained.
+    """
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from gs_pipeline.trainer.train_mcmc import _render_opacity
+
+    o = torch.randn(256) * 4.0  # wide logits: sigmoid vs abs().clamp() differ hugely
+    # Even with taming *enabled* in config, render opacity must stay sigmoid.
+    cfg = SimpleNamespace(
+        taming_opacity_enabled=True, taming_start_frac=0.5, iterations=1000,
+    )
+    for step in (0, 250, 499, 500, 501, 750, 999):
+        got = _render_opacity(o, step, cfg)
+        assert torch.allclose(got, torch.sigmoid(o), atol=1e-6), f"mismatch at step {step}"
 
 
 def test_load_valid_mask_none_passthrough():

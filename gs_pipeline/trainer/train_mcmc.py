@@ -121,11 +121,33 @@ class TrainerConfig:
     prog_res_mid_fraction: float = 0.40      # then N% of iters at 0.5× res; rest = full
     export_splat_binary: bool = True     # write scene.splat alongside scene.ply
     sh_freq_reg_weight: float = 0.01    # L2 on SH rest; linearly decays to 0 at 50% of iters
-    taming_opacity_enabled: bool = True   # "Taming 3DGS": abs().clamp() opacity after midpoint
-    taming_start_frac: float = 0.5        # training fraction when taming activates
+    taming_opacity_enabled: bool = False  # NO-OP (back-compat); opacity always sigmoid — see _render_opacity
+    taming_start_frac: float = 0.5        # unused (kept for config back-compat)
     fisher_prune_enabled: bool = False    # Fisher info pruning post-training (off by default)
     fisher_prune_ratio: float = 0.5       # keep this fraction of splats by gradient importance
     fisher_prune_n_views: int = 20        # training views sampled for gradient accumulation
+
+
+def _render_opacity(opacities, step, config):
+    """Opacity activation used for rendering **during training**.
+
+    This MUST match the activation every downstream consumer applies to the
+    stored ``opacities`` parameter: the INRIA PLY export stores the raw logit
+    and viewers apply ``sigmoid``; holdout eval / preview (`render_eval`), the
+    opacity filter (`filter_splats`), the MCMC pruning threshold, and the
+    opacity regularizer all use ``sigmoid``. So training renders with
+    ``sigmoid(opacities)`` too — otherwise the exported / evaluated / filtered
+    model is a *different* model than the one being optimized.
+
+    Historical note: a "Taming 3DGS" variant switched to ``abs().clamp(0, 1)``
+    after ``taming_start_frac`` of training, but nothing downstream matched it,
+    so every default job silently shipped/evaluated a mismatched model past the
+    midpoint (and clamped values sat in a zero-gradient region, so opacity
+    stopped learning). That switch is disabled; ``taming.enabled`` is now a
+    no-op kept only for config backward-compatibility.
+    """
+    import torch
+    return torch.sigmoid(opacities)
 
 
 def load_trainer_config(yaml_path: Path, *, iterations_override: Optional[int] = None) -> TrainerConfig:
@@ -200,7 +222,7 @@ def load_trainer_config(yaml_path: Path, *, iterations_override: Optional[int] =
         prog_res_mid_fraction=float(rasterizer_cfg.get("prog_res_mid_fraction", 0.40)),
         export_splat_binary=bool(export_cfg.get("splat_binary", True)),
         sh_freq_reg_weight=float(reg.get("sh_freq_reg_weight", 0.01)),
-        taming_opacity_enabled=bool(raw.get("taming", {}).get("enabled", True)),
+        taming_opacity_enabled=bool(raw.get("taming", {}).get("enabled", False)),
         taming_start_frac=float(raw.get("taming", {}).get("start_frac", 0.5)),
         fisher_prune_enabled=bool(raw.get("fisher_prune", {}).get("enabled", False)),
         fisher_prune_ratio=float(raw.get("fisher_prune", {}).get("keep_ratio", 0.5)),
@@ -555,16 +577,9 @@ def train(
             for pg in optimizers["means"].param_groups:
                 pg["lr"] = lr_means
 
-            # Taming 3DGS: after the training midpoint, use abs().clamp() instead of
-            # sigmoid so gradient flow through near-zero opacities is stronger, which
-            # forces low-value Gaussians to either grow or die rather than accumulate
-            # as hazy "Milky Way" artifacts.
-            _opa_for_render = (
-                opacities.abs().clamp(0.0, 1.0)
-                if config.taming_opacity_enabled
-                and step >= int(config.iterations * config.taming_start_frac)
-                else torch.sigmoid(opacities)
-            )
+            # Opacity activation must match every downstream consumer (export,
+            # eval, filter, reg all use sigmoid) — see _render_opacity.
+            _opa_for_render = _render_opacity(opacities, step, config)
             try:
                 colors, alphas, info = rasterization(
                     means=means,
@@ -1076,8 +1091,9 @@ def _load_image_tensor(image_path: Path, downscale: float, device):
 def _load_valid_mask(mask_path, device, *, target_hw=None):
     """Load a Metashape mask PNG as a (H, W, 1) validity tensor on ``device``.
 
-    Inverts Metashape's convention (white=excluded → 0, black=keep → 1) so the
-    result can be multiplied directly against pred/target in the loss.
+    Metashape's convention is white(255)=valid/kept, black(0)=excluded (masks
+    derive from the image alpha channel — opaque subject is kept). The returned
+    validity tensor is 1=valid, 0=masked, ready to multiply against pred/target.
     Returns None if mask_path is None (no mask for this camera).
 
     ``target_hw`` is the (H, W) of the already-loaded training image. The mask
@@ -1098,8 +1114,11 @@ def _load_valid_mask(mask_path, device, *, target_hw=None):
             if (img.size[1], img.size[0]) != (th, tw):
                 img = img.resize((max(1, tw), max(1, th)), Image.NEAREST)
         arr = np.array(img, dtype=np.float32) / 255.0
-        # Invert: Metashape white=excluded → we want 0=excluded, 1=valid.
-        valid = torch.from_numpy(1.0 - arr).unsqueeze(-1).to(device)  # (H, W, 1)
+        # Metashape masks come from the image alpha channel (opaque subject =
+        # kept), so white(255)=valid, black(0)=excluded. valid = arr directly:
+        # 1=keep, 0=masked-out. (Earlier code did `1 - arr`, which inverted the
+        # mask and trained the excluded background while deleting the subject.)
+        valid = torch.from_numpy(arr).unsqueeze(-1).to(device)  # (H, W, 1)
         return valid
     except Exception:
         return None

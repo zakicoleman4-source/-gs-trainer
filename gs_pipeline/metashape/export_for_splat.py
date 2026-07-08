@@ -337,7 +337,8 @@ def _export_masks(
     """Export per-camera masks from the chunk into ``masks_dir``.
 
     Masks are saved as PNG files with the same stem as the camera label.
-    Follows Metashape convention: white pixels (255) = excluded region.
+    Metashape convention: white pixels (255) = valid/kept region, black (0) =
+    excluded (masks derive from the image alpha channel — opaque subject kept).
     Returns the number of masks exported; removes the directory if none found.
     """
     masks_dir = Path(masks_dir)

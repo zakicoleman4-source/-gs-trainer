@@ -108,8 +108,10 @@ preview:
   panel_height: 400  # pixels tall for each panel in the strip
 
 taming:
-  enabled: true       # "Taming 3DGS": abs().clamp() opacity after training midpoint
-  start_frac: 0.5     # fraction of training when the switch activates
+  enabled: false      # NO-OP (kept for back-compat). The old abs().clamp() opacity
+                      # switch shipped a model that mismatched sigmoid export/eval;
+                      # opacity now always renders as sigmoid. See _render_opacity.
+  start_frac: 0.5     # unused
 
 fisher_prune:
   enabled: false      # gradient-based importance pruning post-filter (adds ~5 min)
