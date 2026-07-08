@@ -202,6 +202,21 @@ def render_live_dashboard(
                                 mime="application/octet-stream",
                                 key=f"dl_mid_{latest.name}")
 
+    # Cinematic orbit fly-through of the final splat — shown inline; this is the
+    # single most client-visible artifact, so it plays right in the dashboard.
+    orbit = getattr(js.outputs, "orbit_mp4", None)
+    if orbit and Path(orbit).is_file():
+        st.markdown("**Orbit fly-through**")
+        _orbit_bytes = Path(orbit).read_bytes()
+        st.video(_orbit_bytes)
+        st.download_button(
+            "Download scene_orbit.mp4",
+            data=_orbit_bytes,
+            file_name="scene_orbit.mp4",
+            mime="video/mp4",
+            key="dl_orbit",
+        )
+
     # Timelapse video
     timelapse = getattr(js.outputs, 'timelapse_mp4', None)
     if timelapse and Path(timelapse).is_file():
@@ -259,6 +274,20 @@ def render_live_dashboard(
             import json as _json
             try:
                 _rpt = _json.loads(Path(report_json_path).read_text(encoding="utf-8"))
+                # Integrity gate verdict: make a silently-broken scene loud.
+                _qa = _rpt.get("scene_qa")
+                if _qa:
+                    if _qa.get("passed") is False:
+                        st.error(
+                            "**Scene integrity check FAILED.** The exported splat "
+                            "may not render correctly.\n\n"
+                            f"_{_qa.get('verdict', '')}_\n\n"
+                            "Common causes: too few/misaligned photos, a bad dense "
+                            "cloud, or too few iterations. Re-check the input bundle "
+                            "or try the Maximum preset."
+                        )
+                    elif any(i.get("severity") == "warn" for i in _qa.get("issues", [])):
+                        st.warning(f"Scene quality warning — {_qa.get('verdict', '')}")
                 _filt = _rpt.get("filter")
                 if _filt and _filt.get("n_input"):
                     n_in = _filt["n_input"]
@@ -292,6 +321,21 @@ def render_live_dashboard(
                     data=f.read(), file_name="scene.splat",
                     mime="application/octet-stream", key="dl_splat",
                 )
+
+        # Shareable, self-contained results page (orbit video + metrics +
+        # downloads + SuperSplat hand-off). Keep it in the same folder as the
+        # scene files so its relative links resolve.
+        viewer_p = getattr(js.outputs, "viewer_html", None)
+        if viewer_p and Path(viewer_p).is_file():
+            st.download_button(
+                "Download viewer.html (shareable results page)",
+                data=Path(viewer_p).read_bytes(), file_name="viewer.html",
+                mime="text/html", key="dl_viewer",
+            )
+            st.caption(
+                "Put viewer.html in the same folder as scene.ply / scene_orbit.mp4, "
+                "then open it to share a polished summary with your client."
+            )
 
         final_unf = getattr(js.outputs, "final_ply_unfiltered", None)
         if final_unf and Path(final_unf).is_file():

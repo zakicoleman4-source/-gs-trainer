@@ -103,6 +103,18 @@ timelapse:
   fps: 10        # frames per second in output video
   max_frames: 200   # cap: skip frames if more than this many were saved
 
+# Cinematic orbit fly-through of the FINAL splat (scene_orbit.mp4). Geometry is
+# derived from the training cameras + content centroid, so no per-scene tuning.
+orbit_video:
+  enabled: true
+  n_frames: 120       # frames in one full revolution
+  fps: 30             # n_frames/fps seconds of video (120/30 = 4s loop)
+  width: 1280
+  height: 720
+  radius_scale: 1.0   # multiply auto-derived orbit radius (>1 pulls camera back)
+  height_scale: 1.0   # multiply auto-derived orbit height above the content
+  fov_deg: null       # null = derive vertical FoV from the cameras
+
 preview:
   strip_width: 3     # number of panels in preview strip (left/center/right holdout cameras)
   panel_height: 400  # pixels tall for each panel in the strip

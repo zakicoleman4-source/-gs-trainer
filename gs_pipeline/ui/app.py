@@ -147,10 +147,31 @@ def _phase_preflight() -> None:
         st.warning(
             f"**Large scene detected** — {report.n_cameras} cameras exceeds "
             f"the 500-camera threshold. Training will partition into a "
-            f"**{rows} x {cols} grid** ({report.n_blocks} blocks, "
-            f"~{report.n_cameras // report.n_blocks} cameras per block). "
+            f"**{rows} × {cols} grid** ({report.n_blocks} non-empty blocks, "
+            f"~{report.n_cameras // max(report.n_blocks, 1)} cameras per block). "
             f"Each block trains independently and results are merged into one PLY."
         )
+        # VRAM-aware city-scale plan: show whether every tile fits this GPU,
+        # so a whole-city job's memory footprint is visible before it starts.
+        plan = getattr(report, "city_plan", None)
+        if plan:
+            gpu_gb = plan.get("vram_budget_gb", 0)
+            if plan.get("all_fit", True):
+                st.success(
+                    f"City tiling plan: **{plan['n_blocks']} blocks**, densest "
+                    f"≈ {plan['max_block_points']:,} pts ≈ "
+                    f"**{plan['max_block_vram_gb']:.0f} GB** — all tiles fit the "
+                    f"{gpu_gb:.0f} GB GPU."
+                )
+            else:
+                st.error(
+                    f"City tiling plan: densest tile ≈ {plan['max_block_points']:,} "
+                    f"pts ≈ **{plan['max_block_vram_gb']:.0f} GB**, over the "
+                    f"{gpu_gb:.0f} GB budget. Those tiles will be downscaled to fit — "
+                    f"use a larger-VRAM GPU for full detail."
+                )
+            for note in plan.get("notes", []):
+                st.caption(f"• {note}")
     for w in report.warnings:
         st.warning(w)
 
