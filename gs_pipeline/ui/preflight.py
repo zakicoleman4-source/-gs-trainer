@@ -9,6 +9,7 @@ responsible for cleanup (e.g. by hashing the zip into the inbox path later).
 """
 from __future__ import annotations
 
+import logging
 import shutil
 import tempfile
 import zipfile
@@ -16,10 +17,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+_log = logging.getLogger(__name__)
+
 from gs_pipeline.trainer.budget import Budget, GPUInfo, compute_budget, detect_gpu
 from gs_pipeline.trainer.init_from_pcd import load_and_downsample
 from gs_pipeline.trainer.parse_metashape import parse_cameras_xml
-from gs_pipeline.trainer.scene_partition import should_partition, _auto_grid_size
+from gs_pipeline.trainer.scene_partition import (
+    should_partition, _auto_grid_size, _extract_camera_positions,
+)
+from gs_pipeline.trainer import city_scale
 
 
 @dataclass
@@ -46,6 +52,7 @@ class PreflightReport:
     block_grid: tuple[int, int] = (1, 1)
     cameras_per_block: list[int] = None
     trainer_backend: str = "mcmc"
+    city_plan: dict = None      # city_scale.CityPartitionPlan.to_dict() for large scenes
 
 
 def estimate_training_minutes(target_splats: int, iterations: int) -> float:
@@ -147,11 +154,29 @@ def run_preflight(
 
         n_cams = budget.n_cameras
         large = should_partition(n_cams)
+        city_plan_dict = None
         if large:
-            rows, cols = _auto_grid_size(n_cams)
-            n_blk = rows * cols
-            avg = n_cams // n_blk
-            cams_per_block = [avg] * n_blk
+            # VRAM-aware, density-adaptive tiling so each block fits the GPU —
+            # falls back to the camera-count grid if planning fails for any reason.
+            try:
+                cam_positions = _extract_camera_positions(scene)
+                vram_gb = budget.gpu.total_vram_bytes / 1e9
+                plan = city_scale.plan_city_partition(
+                    cam_positions, init_cloud.xyz, vram_gb=vram_gb,
+                )
+                rows, cols = plan.rows, plan.cols
+                city_plan_dict = plan.to_dict()
+                cams_per_block = [b.n_cameras for b in plan.blocks if b.n_cameras > 0]
+                n_blk = len(cams_per_block)
+                if not cams_per_block:  # pathological; keep the grid honest
+                    cams_per_block = [n_cams]
+                    n_blk = 1
+            except Exception as _plan_exc:
+                _log.warning("city partition planning failed, using camera-count grid: %s", _plan_exc)
+                rows, cols = _auto_grid_size(n_cams)
+                n_blk = rows * cols
+                avg = n_cams // n_blk
+                cams_per_block = [avg] * n_blk
         else:
             rows, cols = 1, 1
             n_blk = 1
@@ -179,6 +204,7 @@ def run_preflight(
             n_blocks=n_blk,
             block_grid=(rows, cols),
             cameras_per_block=cams_per_block,
+            city_plan=city_plan_dict,
         )
     finally:
         if _owns_extract:
