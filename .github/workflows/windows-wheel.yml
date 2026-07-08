@@ -32,6 +32,11 @@ on:
       - ".github/workflows/windows-wheel.yml"
       - "packaging/**"
 
+# Only keep the newest run per branch — CUDA builds are long; don't pile up.
+concurrency:
+  group: windows-wheel-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-wheel:
     runs-on: windows-2022
