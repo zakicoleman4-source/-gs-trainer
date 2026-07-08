@@ -1,0 +1,84 @@
+name: windows-gsplat-wheel
+
+# AOT-compile a redistributable gsplat wheel for Windows — the LichtFeld-style
+# packaging linchpin. Building the CUDA extension ONCE here (in CI) means the
+# shipped app needs only an NVIDIA driver on the client, never the CUDA toolkit
+# or a compiler. Mirrors the proven Linux Docker recipe (gsplat 1.4.0, torch
+# 2.4.1 + cu124, CUDA 12.4) but on a windows runner with VS2022.
+#
+# Output: dist/gsplat-*.whl uploaded as a build artifact. Consumed by the
+# PyInstaller freeze job (added once this wheel builds green).
+#
+# NOTE: the standard GitHub windows runner has VS2022 + a GPU-less environment.
+# Building the wheel needs the CUDA TOOLKIT (compile) but NOT a GPU. Importing /
+# rasterizing to verify the wheel DOES need a GPU — do that on a self-hosted GPU
+# runner or the client box (see packaging/README.md), not here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      gsplat_version:
+        description: "gsplat version to build"
+        default: "1.4.0"
+      arch_list:
+        description: "CUDA arches to compile for (TORCH_CUDA_ARCH_LIST)"
+        default: "7.0;7.5;8.0;8.6;8.9;9.0"
+
+jobs:
+  build-wheel:
+    runs-on: windows-2022
+    env:
+      PYTHON_VERSION: "3.11"
+      TORCH_VERSION: "2.4.1"
+      CUDA_VERSION: "12.4.1"
+      # gsplat compiles all listed SM arches into the wheel so one binary covers
+      # Turing..Hopper. Matches CLAUDE.md's TORCH_CUDA_ARCH_LIST.
+      TORCH_CUDA_ARCH_LIST: ${{ github.event.inputs.arch_list }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CUDA toolkit ${{ env.CUDA_VERSION }}
+        uses: Jimver/cuda-toolkit@v0.2.19
+        id: cuda
+        with:
+          cuda: "12.4.1"
+          method: "network"
+          # nvcc + libraries are enough to compile the extension; no full toolkit.
+          sub-packages: '["nvcc", "cudart", "thrust", "visual_studio_integration"]'
+
+      - name: Show toolchain
+        shell: cmd
+        run: |
+          nvcc --version
+          python --version
+
+      - name: Install torch ${{ env.TORCH_VERSION }} (cu124)
+        run: |
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip install torch==${{ env.TORCH_VERSION }} --index-url https://download.pytorch.org/whl/cu124
+
+      - name: Build gsplat wheel (compiles CUDA extension AOT)
+        shell: cmd
+        env:
+          # Force gsplat to compile the CUDA extension into the wheel rather than
+          # deferring to first-run JIT (the whole point — no client-side build).
+          MAX_JOBS: "4"
+        run: |
+          set TORCH_CUDA_ARCH_LIST=%TORCH_CUDA_ARCH_LIST%
+          python -m pip wheel "gsplat==${{ github.event.inputs.gsplat_version }}" --no-deps --no-build-isolation -w dist
+
+      - name: List built wheels
+        shell: cmd
+        run: dir dist
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gsplat-win-cp311-cu124
+          path: dist/*.whl
+          if-no-files-found: error
