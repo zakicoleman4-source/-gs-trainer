@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import time
 from pathlib import Path
 
 import streamlit as st
@@ -40,6 +41,9 @@ def _init_state() -> None:
     st.session_state.setdefault("preflight", None)
     st.session_state.setdefault("uploaded_bundle_path", None)
     st.session_state.setdefault("job_id", None)
+    # Jobs the user has explicitly closed via "Submit another bundle" — so a
+    # finished job we auto-re-attach doesn't immediately bounce them back to it.
+    st.session_state.setdefault("dismissed_jobs", set())
 
 
 DEFAULT_LOGS = Path(os.environ.get("GS_LOGS", "/data/logs"))
@@ -275,33 +279,71 @@ def _reset() -> None:
     up = st.session_state.get("uploaded_bundle_path")
     if up:
         shutil.rmtree(Path(up).parent, ignore_errors=True)
+    # Remember the job we're closing so auto-re-attach doesn't bounce us back to
+    # this finished job on the next rerun.
+    jid = st.session_state.get("job_id")
+    if jid and jid != "pending":
+        st.session_state.setdefault("dismissed_jobs", set()).add(jid)
     for key in ("phase", "preflight", "uploaded_bundle_path", "job_id"):
         st.session_state[key] = None
     st.session_state["phase"] = "upload"
 
 
-def _find_active_job(work_root: Path) -> str | None:
-    """Return the job_id of any currently-running job found on disk.
+# Non-terminal states, from job_state.State — a job in any of these is still
+# in progress and should re-attach outright. (Previously this set listed the
+# non-existent "init"/"filtering" and omitted "queued"/"resuming", so queued
+# and OOM-retrying jobs failed to re-attach.)
+_ACTIVE_STATES = frozenset({"queued", "preflight", "training", "resuming"})
+_TERMINAL_STATES = frozenset({"done", "failed"})
+# How long after a job finishes we still bounce a returning client onto its
+# result/error screen instead of the empty home page.
+TERMINAL_REATTACH_MAX_AGE_S = 6 * 3600
 
-    Allows the UI to auto-attach to a job the watcher started before the
-    browser session opened (e.g. a bundle dropped directly into the inbox).
+
+def _find_attachable_job(
+    work_root: Path,
+    *,
+    dismissed=frozenset(),
+    max_terminal_age_s: float = TERMINAL_REATTACH_MAX_AGE_S,
+    now_ts: float | None = None,
+) -> str | None:
+    """Job the UI should re-attach to after a session reset (browser reload,
+    laptop sleep, or a bundle dropped straight into the inbox).
+
+    Prefers any in-progress job, so a reload mid-training lands back on the live
+    dashboard. If none is in progress, returns the most-recent terminal
+    (done/failed) job modified within ``max_terminal_age_s`` — so a client who
+    leaves and comes back after their job finished (or failed) sees the result
+    or error instead of the empty home screen. ``dismissed`` job_ids (closed via
+    "Submit another bundle") are skipped so they don't bounce back.
     """
     import json
 
-    active_states = {"training", "preflight", "init", "filtering"}
+    now = now_ts if now_ts is not None else time.time()
     candidates = sorted(
         work_root.glob("*/state.json"),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
+    newest_terminal: str | None = None
     for state_file in candidates:
         try:
             data = json.loads(state_file.read_text())
-            if data.get("state") in active_states:
-                return data["job_id"]
         except Exception:
-            pass
-    return None
+            continue
+        job_id = data.get("job_id")
+        state = data.get("state")
+        if not job_id or job_id in dismissed:
+            continue
+        if state in _ACTIVE_STATES:
+            return job_id  # in-progress wins outright, regardless of age
+        if (
+            newest_terminal is None
+            and state in _TERMINAL_STATES
+            and now - state_file.stat().st_mtime <= max_terminal_age_s
+        ):
+            newest_terminal = job_id  # first (newest) valid terminal; keep scanning for an active one
+    return newest_terminal
 
 
 def main() -> None:
@@ -309,7 +351,10 @@ def main() -> None:
     _init_state()
     phase = st.session_state["phase"]
     if phase == "upload" and st.session_state.get("job_id") is None:
-        active = _find_active_job(DEFAULT_WORK_ROOT)
+        active = _find_attachable_job(
+            DEFAULT_WORK_ROOT,
+            dismissed=st.session_state.get("dismissed_jobs", frozenset()),
+        )
         if active:
             st.session_state["job_id"] = active
             st.session_state["phase"] = "training"

@@ -187,3 +187,91 @@ def test_app_can_choose_maximum_preset_via_apptest():
     # Phase remained `upload` (no file uploaded yet).
     assert at.session_state["phase"] == "upload"
     assert at.session_state["quality_preset"] == "Maximum"
+
+
+# ---------------------------------------------------------------------------
+# Re-attach after a session reset (browser reload / laptop sleep clears
+# st.session_state).  A returning client must land back on their job — a
+# finished/failed job must NOT drop them on the empty home screen.
+# ---------------------------------------------------------------------------
+
+def _write_job(work_root: Path, job_id: str, state: State, *, age_s: float = 0.0):
+    """Write a job's state.json in state `state`, with mtime `age_s` in the past."""
+    import os
+    js = new_job_state(job_id)
+    if state in (State.PREFLIGHT, State.TRAINING, State.RESUMING, State.DONE, State.FAILED):
+        js.start_preflight()
+    if state in (State.TRAINING, State.RESUMING, State.DONE, State.FAILED):
+        pre = PreflightSnapshot(
+            n_cameras=6, total_megapixels=10.0, dense_pts=1000,
+            target_splats=1_000_000, hard_cap_splats=5_000_000, iterations=1000,
+            downscale_factor=1.0, image_max_side=512, quality_preset="Auto",
+            gpu_name="(test)", gpu_total_vram_bytes=24 * 10**9, notes=[],
+        )
+        js.start_training(pre)
+    if state is State.RESUMING:
+        js.mark_resuming()
+    elif state is State.DONE:
+        js.finish(OutputsSnapshot())
+    elif state is State.FAILED:
+        js.mark_failed("boom")
+    path = state_path_for(work_root, job_id)
+    write_state(js, path)
+    if age_s:
+        past = path.stat().st_mtime - age_s
+        os.utime(path, (past, past))
+    return path
+
+
+def test_reattach_resuming_job():
+    """A job mid OOM-retry (`resuming`) must re-attach — it is in-progress."""
+    from gs_pipeline.ui import app
+    import tempfile
+    root = Path(tempfile.mkdtemp())
+    _write_job(root, "job_resuming", State.RESUMING)
+    assert app._find_attachable_job(root) == "job_resuming"
+
+
+def test_reattach_recent_done_job():
+    """A finished job the client returns to must re-surface, not show home."""
+    from gs_pipeline.ui import app
+    import tempfile
+    root = Path(tempfile.mkdtemp())
+    _write_job(root, "job_done", State.DONE, age_s=60)
+    assert app._find_attachable_job(root) == "job_done"
+
+
+def test_reattach_recent_failed_job():
+    """A crashed/OOM-failed job must re-surface with its error, not show home."""
+    from gs_pipeline.ui import app
+    import tempfile
+    root = Path(tempfile.mkdtemp())
+    _write_job(root, "job_failed", State.FAILED, age_s=60)
+    assert app._find_attachable_job(root) == "job_failed"
+
+
+def test_stale_terminal_job_not_reattached():
+    """An old finished job must not hijack the home screen forever."""
+    from gs_pipeline.ui import app
+    import tempfile
+    root = Path(tempfile.mkdtemp())
+    _write_job(root, "job_old", State.DONE, age_s=48 * 3600)
+    assert app._find_attachable_job(root) is None
+
+
+def test_active_job_preferred_over_terminal():
+    from gs_pipeline.ui import app
+    import tempfile
+    root = Path(tempfile.mkdtemp())
+    _write_job(root, "job_done", State.DONE, age_s=10)
+    _write_job(root, "job_training", State.TRAINING, age_s=30)
+    assert app._find_attachable_job(root) == "job_training"
+
+
+def test_dismissed_job_not_reattached():
+    """After the user clicks 'Submit another bundle', that job must not bounce back."""
+    from gs_pipeline.ui import app
+    import tempfile
+    root = Path(tempfile.mkdtemp())
+    _write_job(root, "job_done", State.DONE, age_s=60)
+    assert app._find_attachable_job(root, dismissed={"job_done"}) is None
