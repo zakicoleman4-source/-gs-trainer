@@ -381,6 +381,27 @@ def test_render_opacity_matches_downstream_sigmoid_across_taming_boundary():
         assert torch.allclose(got, torch.sigmoid(o), atol=1e-6), f"mismatch at step {step}"
 
 
+def test_should_abort_divergence_honors_configured_bar():
+    """The divergence check must use config.divergence_min_psnr, not a hardcoded
+    8.0 — otherwise the per-scene auto-tuned bar and the default (12) are dead."""
+    from types import SimpleNamespace
+    from gs_pipeline.trainer.train_mcmc import _should_abort_divergence
+
+    cfg = SimpleNamespace(divergence_check_at_step=6000, divergence_min_psnr=12.0)
+    # After the check step, PSNR below the configured bar -> abort.
+    assert _should_abort_divergence(11.0, 7000, cfg) is True
+    # ...but 11 dB would NOT have aborted under the old hardcoded 8.0.
+    assert _should_abort_divergence(13.0, 7000, cfg) is False
+    # Before the check step: never abort, however low.
+    assert _should_abort_divergence(2.0, 3000, cfg) is False
+    # No holdout yet: never abort.
+    assert _should_abort_divergence(None, 7000, cfg) is False
+    # A tiny-scene config with a lower bar tolerates a lower PSNR.
+    tiny = SimpleNamespace(divergence_check_at_step=3000, divergence_min_psnr=8.0)
+    assert _should_abort_divergence(9.0, 4000, tiny) is False
+    assert _should_abort_divergence(7.0, 4000, tiny) is True
+
+
 def test_load_valid_mask_none_passthrough():
     torch = pytest.importorskip("torch")
     from gs_pipeline.trainer.train_mcmc import _load_valid_mask

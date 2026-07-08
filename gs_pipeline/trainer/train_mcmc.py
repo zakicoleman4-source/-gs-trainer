@@ -128,6 +128,18 @@ class TrainerConfig:
     fisher_prune_n_views: int = 20        # training views sampled for gradient accumulation
 
 
+def _should_abort_divergence(holdout_psnr, step, config) -> bool:
+    """True when a holdout PSNR is below the configured divergence bar at/after
+    the check step. Honors ``config.divergence_min_psnr`` (default 12 dB,
+    auto-tuned to 8-10 dB for tiny scenes) instead of a hardcoded threshold."""
+    return bool(
+        config.divergence_check_at_step
+        and step >= config.divergence_check_at_step
+        and holdout_psnr is not None
+        and holdout_psnr < config.divergence_min_psnr
+    )
+
+
 def _render_opacity(opacities, step, config):
     """Opacity activation used for rendering **during training**.
 
@@ -732,17 +744,15 @@ def train(
                 )
                 write_state(job_state, job_state_path)
 
-                # Divergence abort: only abort on truly catastrophic quality
-                # (PSNR < 8 dB = random noise). A fixed threshold of 12 dB
-                # incorrectly kills training on small GPUs where PSNR naturally
-                # dips late due to VRAM constraints. We want to NEVER crash
-                # a client's training for a recoverable quality dip.
-                if (config.divergence_check_at_step and step >= config.divergence_check_at_step
-                        and holdout_psnr is not None
-                        and holdout_psnr < 8.0):
+                # Divergence abort: bail only on catastrophic quality, using the
+                # configured (and per-scene auto-tuned) bar. auto_adjust_config_
+                # for_scene lowers divergence_min_psnr to 8-10 dB for tiny scenes
+                # (which naturally dip on small GPUs); normal scenes keep the
+                # higher default so a genuinely diverging run is still caught.
+                if _should_abort_divergence(holdout_psnr, step, config):
                     raise _DivergenceAbort(
-                        f"holdout PSNR {holdout_psnr:.2f} dB — catastrophically low, aborting "
-                        f"at step {step}"
+                        f"holdout PSNR {holdout_psnr:.2f} dB below divergence bar "
+                        f"{config.divergence_min_psnr:.1f} dB, aborting at step {step}"
                     )
 
             if step % config.preview_every == 0:

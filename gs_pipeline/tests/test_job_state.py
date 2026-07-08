@@ -178,6 +178,29 @@ def test_from_dict_rejects_wrong_schema_version():
         JobState.from_dict(d)
 
 
+def test_from_dict_ignores_unknown_forward_keys():
+    """A state.json written by a newer worker (extra nested fields, same schema
+    version) must not crash an older reader's poll loop with TypeError."""
+    d = new_job_state("j").to_dict()
+    d["outputs"] = {**(d.get("outputs") or {}), "some_future_field": 123}
+    d["progress"] = {**(d.get("progress") or {}), "another_new_metric": [1, 2, 3]}
+    js = JobState.from_dict(d)  # must not raise
+    assert js.job_id == "j"
+    assert not hasattr(js.outputs, "some_future_field")
+
+
+def test_safe_read_state_survives_forward_keys(tmp_path: Path):
+    from gs_pipeline.trainer.job_state import write_state
+    js = new_job_state("j2")
+    write_state(js, tmp_path / "state.json")
+    import json as _json
+    data = _json.loads((tmp_path / "state.json").read_text())
+    data["outputs"]["brand_new_key"] = {"nested": True}
+    (tmp_path / "state.json").write_text(_json.dumps(data), encoding="utf-8")
+    out = safe_read_state(tmp_path / "state.json")
+    assert out is not None and out.job_id == "j2"
+
+
 # ---------------------------------------------------------------------------
 # Atomic file IO
 # ---------------------------------------------------------------------------

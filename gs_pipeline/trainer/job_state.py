@@ -244,12 +244,18 @@ class JobState:
                 f"unsupported state.json schema_version={schema} "
                 f"(expected {SCHEMA_VERSION})"
             )
+        # Filter unknown keys on every nested dataclass so a state.json written
+        # by a NEWER worker (with additional fields) doesn't crash an older
+        # reader's poll loop with TypeError. Only a schema_version bump (above)
+        # signals a hard, incompatible break.
+        from dataclasses import fields as _dc_fields
+
+        def _only(cls_, data):
+            valid = {f.name for f in _dc_fields(cls_)}
+            return {k: v for k, v in data.items() if k in valid}
+
         preflight_d = d.get("preflight")
-        if preflight_d:
-            valid_keys = {f.name for f in __import__("dataclasses").fields(PreflightSnapshot)}
-            preflight = PreflightSnapshot(**{k: v for k, v in preflight_d.items() if k in valid_keys})
-        else:
-            preflight = None
+        preflight = PreflightSnapshot(**_only(PreflightSnapshot, preflight_d)) if preflight_d else None
         progress_d = d.get("progress") or {}
         outputs_d = d.get("outputs") or {}
         return cls(
@@ -260,8 +266,8 @@ class JobState:
             started_at=d.get("started_at"),
             last_update_at=d.get("last_update_at"),
             preflight=preflight,
-            progress=ProgressSnapshot(**progress_d) if progress_d else ProgressSnapshot(),
-            outputs=OutputsSnapshot(**outputs_d) if outputs_d else OutputsSnapshot(),
+            progress=ProgressSnapshot(**_only(ProgressSnapshot, progress_d)) if progress_d else ProgressSnapshot(),
+            outputs=OutputsSnapshot(**_only(OutputsSnapshot, outputs_d)) if outputs_d else OutputsSnapshot(),
             error_msg=d.get("error_msg"),
             bundle_filename=d.get("bundle_filename"),
         )
