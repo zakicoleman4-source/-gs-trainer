@@ -242,7 +242,8 @@ def parse_cameras_xml(
         warnings.append(
             "Chunk-level <transform> is non-identity. Training will use "
             "chunk-local coordinates and ignore this transform. Output splats "
-            "will be in the same local frame as the dense cloud."
+            "are in the dense-cloud frame, minus any georef centering offset "
+            "the pipeline applies (world = local + outputs.world_offset)."
         )
 
     cameras_el = chunk.find("cameras")

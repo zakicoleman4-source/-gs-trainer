@@ -120,6 +120,10 @@ class OutputsSnapshot:
     final_splat_count: Optional[int] = None   # splat count after filter
     metrics_csv: Optional[str] = None
     report_json: Optional[str] = None
+    # Georef offset subtracted before training (for precision). The output PLY is
+    # in a local frame; world = local + world_offset. None when not centered.
+    # Consumers (GIS overlay, multi-date timeline alignment) add it back.
+    world_offset: Optional[list] = None
 
 
 @dataclass

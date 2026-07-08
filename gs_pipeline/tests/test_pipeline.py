@@ -136,6 +136,42 @@ def test_run_job_happy_path(bundle_zip: Path, tmp_job_root: Path):
     assert state.preflight.gpu_name == GPU_24.name
 
 
+def test_run_job_records_world_offset_for_georeferenced_scene(tmp_path: Path, tmp_job_root: Path):
+    """A far-from-origin (georeferenced) scene is centered for precision; the
+    subtracted offset must be recorded so the output can be placed back in world
+    coords (and multi-date captures sharing a GPS frame can align)."""
+    import json
+    offset = (500000.0, 4000000.0, 120.0)
+    bdir = tmp_path / "geo_src"
+    build_bundle(bdir, n_cameras=4, image_size=64, n_points=120, translate=offset)
+    zpath = tmp_path / "geo.zip"
+    zip_bundle(bdir, zpath)
+
+    state = run_job(
+        job_id="job-geo", bundle_zip=zpath,
+        work_root=tmp_job_root / "work", outbox_root=tmp_job_root / "outbox",
+        log_root=tmp_job_root / "logs", gpu=GPU_24, train_fn=_stub_train,
+    )
+    assert state.state is State.DONE
+    wo = state.outputs.world_offset
+    assert wo is not None
+    assert wo == pytest.approx(list(offset), abs=1.0)  # centroid ≈ the applied offset
+    # And the report.json carries the same mapping.
+    report = json.loads(Path(state.outputs.report_json).read_text())
+    assert report["world_offset"] == pytest.approx(list(offset), abs=1.0)
+
+
+def test_run_job_no_world_offset_for_near_origin_scene(bundle_zip: Path, tmp_job_root: Path):
+    """A scene already near the origin is not centered, so no offset is recorded."""
+    state = run_job(
+        job_id="job-near", bundle_zip=bundle_zip,
+        work_root=tmp_job_root / "work", outbox_root=tmp_job_root / "outbox",
+        log_root=tmp_job_root / "logs", gpu=GPU_24, train_fn=_stub_train,
+    )
+    assert state.state is State.DONE
+    assert state.outputs.world_offset is None
+
+
 def test_run_job_writes_state_json_at_each_stage(bundle_zip: Path, tmp_job_root: Path):
     sp = state_path_for(tmp_job_root / "work", "job-002")
     # Before run: no state file.

@@ -236,6 +236,7 @@ def build_bundle(
     cam_radius: float = 2.0,
     cube_extent: float = 0.5,
     seed: int = 0,
+    translate: tuple = (0.0, 0.0, 0.0),
 ) -> SyntheticBundle:
     """Build a synthetic Metashape-like bundle under `out_dir/`.
 
@@ -248,6 +249,7 @@ def build_bundle(
     (out_dir / "masks").mkdir()
 
     rng = np.random.default_rng(seed)
+    t_off = np.asarray(translate, dtype=np.float64)  # georef offset applied to cube + cameras
 
     # Intrinsics: principal point at image center => Agisoft cx=cy=0.
     f = image_size * 1.4  # cube ~40% of frame at radius 2
@@ -264,8 +266,8 @@ def build_bundle(
     labels: list[str] = []
     for i in range(n_cameras):
         theta = 2 * math.pi * i / n_cameras
-        eye = np.array([cam_radius * math.cos(theta), cam_radius * math.sin(theta), 0.0])
-        target = np.zeros(3)
+        eye = np.array([cam_radius * math.cos(theta), cam_radius * math.sin(theta), 0.0]) + t_off
+        target = np.zeros(3) + t_off
         w2c = _look_at_w2c(eye, target, up)
         w2cs.append(w2c)
         c2ws.append(_w2c_to_metashape_transform(w2c))
@@ -273,6 +275,8 @@ def build_bundle(
 
     # Cube cloud.
     xyz, rgb = _cube_point_cloud(n_points=n_points, half_extent=cube_extent, rng=rng)
+    if np.any(t_off):
+        xyz = (xyz + t_off).astype(np.float32)  # shift cube to match georef offset
 
     # Render ground-truth images.
     for label, w2c in zip(labels, w2cs):

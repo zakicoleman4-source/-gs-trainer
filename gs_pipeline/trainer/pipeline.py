@@ -297,6 +297,14 @@ def run_job(
                 budget.notes.append(
                     f"OOM retry {_oom_attempt + 1}: reduced to {new_max_side}px, {new_target:,} splats"
                 )
+        # Record the georef offset so the centered output can be placed back in
+        # world coords (world = local + world_offset). Fixes the silent frame
+        # shift for georeferenced scenes and lets multi-date captures that share
+        # a GPS frame align in the viewer via their per-date offsets.
+        if outputs is not None and _scene_centroid is not None:
+            outputs.world_offset = [float(v) for v in _scene_centroid]
+            _record_world_offset(outputs.report_json, outputs.world_offset)
+
         js.finish(outputs)
         write_state(js, state_path)
         _log.info("job %s done; outputs=%s", job_id, asdict(outputs))
@@ -321,6 +329,25 @@ def run_job(
 # ---------------------------------------------------------------------------
 # Stages
 # ---------------------------------------------------------------------------
+
+def _record_world_offset(report_json_path, world_offset) -> None:
+    """Patch ``world_offset`` into the trainer-written report.json (best-effort).
+
+    The trainer writes report.json without knowing the centering offset (that
+    happens in run_job), so we add it here so a single file carries the mapping
+    world = local + world_offset. Silent no-op if the report is missing/unwritable.
+    """
+    if not report_json_path:
+        return
+    import json
+    p = Path(report_json_path)
+    try:
+        report = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+        report["world_offset"] = world_offset
+        p.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
 
 def _unzip(bundle_zip: Path, dest: Path) -> Path:
     bundle_zip = Path(bundle_zip)
