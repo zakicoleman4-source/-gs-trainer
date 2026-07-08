@@ -74,6 +74,20 @@ def test_heartbeat_written_and_readable(tmp_path):
     assert worker_alive(logs) is True
 
 
+def test_trainer_launch_prefix_source_vs_frozen(monkeypatch):
+    """From source the trainer is spawned via `python -m gs_pipeline...`; in a
+    frozen app (no python/-m) the exe re-invokes itself via `__train__`."""
+    import sys as _sys
+    from gs_pipeline.trainer.watcher import _trainer_launch_prefix
+
+    monkeypatch.setattr(_sys, "frozen", False, raising=False)
+    assert _trainer_launch_prefix("py") == ["py", "-m", "gs_pipeline.trainer.pipeline"]
+
+    monkeypatch.setattr(_sys, "frozen", True, raising=False)
+    pref = _trainer_launch_prefix("py")
+    assert pref == [_sys.executable, "__train__"]
+
+
 def test_wait_with_heartbeat_refreshes_during_long_job(tmp_path):
     """The heartbeat must tick throughout the blocking subprocess wait, not just
     once per run-loop iteration — otherwise the UI flags 'worker dead' for the

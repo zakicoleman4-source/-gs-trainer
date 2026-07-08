@@ -92,3 +92,43 @@ jobs:
           name: gsplat-win-cp311-cu124
           path: dist/*.whl
           if-no-files-found: error
+
+  # Freeze the native "unzip and run" app around the AOT wheel. Runs only after
+  # the wheel builds green. Produces dist/GS Studio/ — client needs only a driver.
+  freeze-app:
+    needs: build-wheel
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Download gsplat wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: gsplat-win-cp311-cu124
+          path: wheel
+      - name: Install runtime + the AOT gsplat wheel + PyInstaller
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.4.1 --index-url https://download.pytorch.org/whl/cu124
+          python -m pip install wheel/*.whl
+          python -m pip install -r gs_pipeline/requirements-cpu.txt
+          python -m pip install pyinstaller
+      - name: Freeze the app
+        run: pyinstaller packaging/gsstudio.spec --noconfirm
+      - name: Sanity — frozen exe imports torch/gsplat/streamlit
+        shell: cmd
+        run: |
+          "dist/GS Studio/GS Studio.exe" __selftest__
+      - name: Package
+        shell: bash
+        run: |
+          cd dist && 7z a "GS-Studio-win64.zip" "GS Studio" >/dev/null && cd ..
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: GS-Studio-win64
+          path: dist/GS-Studio-win64.zip
+          if-no-files-found: error

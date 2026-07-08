@@ -107,6 +107,21 @@ def process_one(
 # Subprocess-based (used in the Docker container)
 # ---------------------------------------------------------------------------
 
+def _trainer_launch_prefix(python: str) -> list:
+    """argv prefix that launches the pipeline CLI for one job.
+
+    From source: ``python -m gs_pipeline.trainer.pipeline``. In a PyInstaller
+    frozen app there is no ``python`` and no importable ``-m`` target, so the
+    app re-invokes ITSELF via a hidden ``__train__`` subcommand (``sys.executable``
+    is the frozen exe). This keeps training in a crash-isolated subprocess — an
+    OOM/segfault kills the trainer, not the whole app — on both native and
+    Docker deployments.
+    """
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "__train__"]
+    return [python, "-m", "gs_pipeline.trainer.pipeline"]
+
+
 def process_one_subprocess(
     paths: WatcherPaths,
     *,
@@ -130,8 +145,7 @@ def process_one_subprocess(
     # fall back to the watcher-level default (from supervisord / CLI arg).
     job_quality = _read_opts_quality(zip_path, default=quality_preset)
 
-    cmd = [
-        python, "-m", "gs_pipeline.trainer.pipeline",
+    cmd = _trainer_launch_prefix(python) + [
         "--job-id", job_id,
         "--bundle-zip", str(zip_path),
         "--work-root", str(paths.work),
