@@ -11,19 +11,26 @@ import math
 import pytest
 
 from gs_pipeline.trainer.budget import (
+    COVERAGE_SPLATS_PER_CAMERA,
     DEFAULT_FIXED_OVERHEAD_BYTES,
     DEFAULT_PER_SPLAT_BYTES,
     DEFAULT_TARGET_CAP_RATIO,
     DEFAULT_TARGET_FLOOR,
     DEFAULT_VRAM_SAFETY,
     GPUInfo,
+    MIN_VIABLE_SPLATS,
     QUALITY_ITERATIONS,
     QUALITY_TARGET_MULT,
-    scale_iterations_for_scene,
+    RESOLUTION_FLOOR_SIDE,
     compute_budget,
     compute_hard_cap_splats,
     compute_image_downscale,
+    compute_max_splats_for_image,
     compute_target_splats,
+    effective_vram_safety,
+    fits_in_vram,
+    recommended_max_image_side,
+    scale_iterations_for_scene,
 )
 
 
@@ -409,3 +416,260 @@ def test_mixed_camera_sizes_per_camera_downscale():
     assert b.downscale_per_camera[0] < b.downscale_per_camera[5]
     # Global downscale_factor is the smallest (Sony's, since 8000 >> side).
     assert b.downscale_factor == pytest.approx(side / 8000, rel=0.01)
+
+
+# ---------------------------------------------------------------------------
+# effective_vram_safety — adaptive reserve (absolute floor + ceiling)
+# ---------------------------------------------------------------------------
+
+def test_effective_safety_small_card_reserves_more():
+    """8 GB card: a flat 8% reserve (0.64 GB) is thinner than the CUDA
+    context alone; the absolute 1.2 GB floor must kick in."""
+    eff = effective_vram_safety(8 * GB)
+    assert eff == pytest.approx(1.0 - 1.2 / 8.0)
+    assert eff < DEFAULT_VRAM_SAFETY
+
+
+def test_effective_safety_midrange_matches_base():
+    """24 GB: 8% = 1.92 GB is inside [1.2, 4] GB -> unchanged."""
+    assert effective_vram_safety(24 * GB) == pytest.approx(DEFAULT_VRAM_SAFETY)
+
+
+def test_effective_safety_huge_card_caps_reserve():
+    """80 GB card: 8% would idle 6.4 GB; reserve is capped at 4 GB."""
+    eff = effective_vram_safety(80 * GB)
+    assert eff == pytest.approx(1.0 - 4.0 / 80.0)
+    assert eff > DEFAULT_VRAM_SAFETY
+
+
+def test_effective_safety_honors_explicit_conservative_base():
+    """An explicitly conservative fraction (< 0.9) is never loosened."""
+    assert effective_vram_safety(24 * GB, 0.5) == pytest.approx(0.5)
+
+
+def test_hard_cap_rejects_4gb_gpu():
+    """4 GB after the 1.2 GB reserve leaves < 3 GB fixed overhead ->
+    training is a guaranteed OOM; refuse honestly instead."""
+    with pytest.raises(ValueError, match="GPU too small"):
+        compute_hard_cap_splats(4 * GB)
+
+
+def test_hard_cap_works_on_6gb_gpu():
+    cap = compute_hard_cap_splats(6 * GB)
+    assert cap > 1_000_000  # (6*0.8 - 3) GB / 1280 B ~= 1.4M
+
+
+# ---------------------------------------------------------------------------
+# target splats — floor vs cap, coverage saturation
+# ---------------------------------------------------------------------------
+
+def test_target_floor_never_exceeds_vram_cap():
+    """Historically the 500k floor was applied AFTER the VRAM clip, so a tiny
+    GPU could be promised more splats than fit."""
+    target, _ = compute_target_splats(
+        dense_pts=100, total_megapixels=0.1, n_cameras=1,
+        hard_cap_splats=400_000,
+    )
+    assert target <= int(400_000 * DEFAULT_TARGET_CAP_RATIO)
+
+
+def test_coverage_saturates_beyond_500_cameras():
+    huge_cap = 10**9  # no clipping
+    t500, _ = compute_target_splats(
+        dense_pts=1, total_megapixels=0.0, n_cameras=500, hard_cap_splats=huge_cap,
+    )
+    t3000, _ = compute_target_splats(
+        dense_pts=1, total_megapixels=0.0, n_cameras=3000, hard_cap_splats=huge_cap,
+    )
+    assert t500 == 500 * COVERAGE_SPLATS_PER_CAMERA  # linear up to 500
+    assert t3000 > t500                               # still monotonic
+    assert t3000 < 3000 * COVERAGE_SPLATS_PER_CAMERA  # but sub-linear past 500
+
+
+def test_coverage_linear_below_saturation():
+    huge_cap = 10**9
+    t400, _ = compute_target_splats(
+        dense_pts=1, total_megapixels=0.0, n_cameras=400, hard_cap_splats=huge_cap,
+    )
+    assert t400 == 400 * COVERAGE_SPLATS_PER_CAMERA
+
+
+# ---------------------------------------------------------------------------
+# iteration scaling — smooth density curve (no cliffs)
+# ---------------------------------------------------------------------------
+
+def test_density_factor_no_cliff_at_5k_pts_per_cam():
+    """The old step function jumped 30% between 4 999 and 5 001 pts/cam."""
+    lo = scale_iterations_for_scene(40_000, n_cameras=150, dense_pts=150 * 4_900)
+    hi = scale_iterations_for_scene(40_000, n_cameras=150, dense_pts=150 * 5_100)
+    assert abs(lo - hi) <= 1000  # at most one rounding quantum apart
+
+
+def test_density_factor_monotonic_nonincreasing():
+    ppcs = [1_000, 3_000, 6_000, 9_000, 15_000, 30_000, 45_000, 70_000]
+    vals = [
+        scale_iterations_for_scene(40_000, n_cameras=150, dense_pts=150 * p)
+        for p in ppcs
+    ]
+    assert vals == sorted(vals, reverse=True)
+
+
+def test_density_factor_endpoints_match_old_extremes():
+    # <= 2k pts/cam -> 1.3x, >= 60k -> 0.9x (150 cams so cam_factor == 1).
+    assert scale_iterations_for_scene(40_000, 150, 150 * 1_000) == 52_000
+    assert scale_iterations_for_scene(40_000, 150, 150 * 70_000) == 36_000
+
+
+# ---------------------------------------------------------------------------
+# compute_max_splats_for_image — inverse of the VRAM estimator
+# ---------------------------------------------------------------------------
+
+def test_max_splats_for_image_is_consistent_with_fits():
+    for vram in (6 * GB, 8 * GB, 24 * GB, 48 * GB):
+        for (w, h) in ((800, 600), (1600, 1200), (3200, 2400)):
+            s = compute_max_splats_for_image(vram, w, h)
+            if s > 0:
+                assert fits_in_vram(vram, s, w, h)
+                # +2% must no longer fit (it is genuinely the maximum-ish).
+                assert not fits_in_vram(vram, int(s * 1.02) + 1000, w, h)
+
+
+def test_max_splats_for_image_zero_when_image_alone_too_big():
+    # 6 GB usable ~4.8 GB minus 3 GB fixed: a 48 MP training image (28.8 GB
+    # of per-pixel buffers) cannot fit at any splat count.
+    assert compute_max_splats_for_image(6 * GB, 8000, 6000) == 0
+
+
+# ---------------------------------------------------------------------------
+# compute_budget — joint (splats x resolution) solve
+# ---------------------------------------------------------------------------
+
+def test_small_scene_on_24gb_keeps_full_recommended_resolution():
+    """The old code sized the image against the theoretical max splat count
+    (0.87 * hard_cap) even when the scene only wanted a fraction of it,
+    needlessly downscaling small scenes. The joint solve must keep the full
+    GPU-class recommended side when the actual target fits."""
+    b = compute_budget(
+        gpu=GPU_24GB,
+        image_sizes=[(8000, 6000)] * 10,
+        dense_pts=50_000,
+        quality_preset="Auto",
+    )
+    assert b.image_max_side == recommended_max_image_side(24 * GB)  # 3200
+    assert b.downscale_factor == pytest.approx(3200 / 8000, rel=0.01)
+    assert not b.will_be_undersized
+
+
+def test_explicit_oversized_max_image_side_is_stepped_down_to_fit():
+    """A user/config-provided max_image_side used to bypass the VRAM fit
+    check entirely -> guaranteed OOM. It must now act as a ceiling only."""
+    b = compute_budget(
+        gpu=GPU_24GB,
+        image_sizes=[(8000, 6000)] * 100,
+        dense_pts=1_000_000,
+        max_image_side=8000,
+    )
+    assert b.image_max_side < 8000
+    tw = int(8000 * b.downscale_per_camera[0])
+    th = int(6000 * b.downscale_per_camera[0])
+    assert fits_in_vram(24 * GB, b.target_splats, tw, th)
+    assert any("stepped down" in n for n in b.notes)
+
+
+def test_8gb_huge_scene_applies_resolution_floor_trade():
+    """On small cards a VRAM-clipped scene used to crush the image side to
+    ~1000px while maxing splats. Trading a slice of splats must keep the
+    training resolution at RESOLUTION_FLOOR_SIDE."""
+    b = compute_budget(
+        gpu=GPUInfo("RTX 3070ish", 8 * GB),
+        image_sizes=[(4000, 3000)] * 200,
+        dense_pts=1_000_000,
+    )
+    assert b.image_max_side == RESOLUTION_FLOOR_SIDE
+    assert b.target_splats >= DEFAULT_TARGET_FLOOR
+    assert any("resolution floor" in n for n in b.notes)
+    tw = int(4000 * b.downscale_per_camera[0])
+    th = int(3000 * b.downscale_per_camera[0])
+    assert fits_in_vram(8 * GB, b.target_splats, tw, th)
+
+
+def test_6gb_sony_scene_still_produces_viable_budget():
+    """6 GB + 48 MP photos: splat budget shrinks, resolution floor holds,
+    and the final combo fits."""
+    b = compute_budget(
+        gpu=GPUInfo("RTX 2060", 6 * GB),
+        image_sizes=[(8000, 6000)] * 300,
+        dense_pts=1_000_000,
+    )
+    assert b.target_splats >= MIN_VIABLE_SPLATS
+    assert b.image_max_side >= 800
+    tw = int(8000 * b.downscale_per_camera[0])
+    th = int(6000 * b.downscale_per_camera[0])
+    assert fits_in_vram(6 * GB, b.target_splats, tw, th)
+
+
+def test_4gb_gpu_budget_raises_gpu_too_small():
+    with pytest.raises(ValueError, match="GPU too small"):
+        compute_budget(
+            gpu=GPUInfo("GTX 1650", 4 * GB),
+            image_sizes=[(1920, 1080)] * 20,
+            dense_pts=100_000,
+        )
+
+
+def test_zero_dimension_image_raises():
+    with pytest.raises(ValueError, match="positive width and height"):
+        compute_budget(
+            gpu=GPU_24GB, image_sizes=[(0, 1080)], dense_pts=1000,
+        )
+
+
+def test_city_scale_3000_cameras_on_48gb():
+    """City scene: iterations clamp at 2x, target clips to the VRAM cap,
+    and the chosen combo fits."""
+    b = compute_budget(
+        gpu=GPU_48GB,
+        image_sizes=[(3840, 2160)] * 3000,
+        dense_pts=1_000_000,
+        quality_preset="Auto",
+    )
+    assert b.iterations == 80_000  # 2.0x clamp on the 40k base
+    assert b.target_splats == int(b.hard_cap_splats * DEFAULT_TARGET_CAP_RATIO)
+    assert b.will_be_undersized
+    tw = int(3840 * max(b.downscale_per_camera))
+    th = int(2160 * max(b.downscale_per_camera))
+    assert fits_in_vram(48 * GB, b.target_splats, tw, th)
+
+
+@pytest.mark.parametrize("vram_gb", [6, 8, 12, 16, 24, 48])
+@pytest.mark.parametrize(
+    "scene",
+    [
+        ("small", [(1920, 1080)] * 20, 100_000),
+        ("typical", [(4000, 3000)] * 80, 1_500_000),
+        ("sony", [(8000, 6000)] * 300, 1_000_000),
+        ("video", [(3840, 2160)] * 1500, 2_000_000),
+        ("mixed", [(8000, 6000)] * 5 + [(3840, 2160)] * 10, 500_000),
+    ],
+    ids=lambda s: s[0] if isinstance(s, tuple) else s,
+)
+def test_budget_fit_invariant_grid(vram_gb, scene):
+    """For every (GPU, scene) combo the returned budget's target splats and
+    largest training image must pass the training-VRAM fit — no exceptions.
+    This is the anti-OOM contract of the whole module."""
+    _name, sizes, dense = scene
+    vram = vram_gb * GB
+    b = compute_budget(
+        gpu=GPUInfo(f"{vram_gb}GB", vram), image_sizes=sizes, dense_pts=dense,
+    )
+    # Largest training image implied by the per-camera factors.
+    tw, th = max(
+        ((int(w * ds), int(h * ds)) for (w, h), ds in zip(sizes, b.downscale_per_camera)),
+        key=lambda p: p[0] * p[1],
+    )
+    assert fits_in_vram(vram, b.target_splats, tw, th)
+    assert b.target_splats >= MIN_VIABLE_SPLATS
+    assert b.image_max_side >= 640  # never collapses to nothing
+    assert 0 < b.iterations
+    assert len(b.downscale_per_camera) == len(sizes)
+    assert all(0 < f <= 1.0 for f in b.downscale_per_camera)
