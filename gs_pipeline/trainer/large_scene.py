@@ -84,6 +84,114 @@ def subset_cloud(init_cloud: "InitCloud", point_mask: np.ndarray) -> "InitCloud"
 # Merge
 # ---------------------------------------------------------------------------
 
+def _crop_mask(means: np.ndarray, tight_min, tight_max) -> np.ndarray:
+    tmin = np.asarray(tight_min, dtype=np.float32)
+    tmax = np.asarray(tight_max, dtype=np.float32)
+    return np.all((means >= tmin) & (means <= tmax), axis=1)
+
+
+def merge_block_plys_streaming(
+    block_plys: list[Path],
+    block_tight_bounds: list[tuple[np.ndarray, np.ndarray]],
+    out_path: Path,
+) -> int:
+    """Crop each block to its tight bounds and write a single INRIA ``scene.ply``
+    **without ever holding more than one block in memory**.
+
+    The in-RAM ``merge_block_plys`` loads every block's PLY into numpy and
+    concatenates — for a city (100+ blocks x millions of splats) that is tens to
+    hundreds of GB of RAM and OOMs at the very end, after days of training. This
+    streams instead: pass 1 crops each block (one at a time) and buffers the
+    survivors to a temp ``.npz``; pass 2 writes the PLY header with the exact
+    total, then appends each block's binary rows. Peak RAM ~= one block.
+
+    Returns the total splat count written. sh_degree is unified to the max across
+    blocks (lower-degree blocks are zero-padded), matching ``merge_block_plys``.
+    """
+    import tempfile
+    from gs_pipeline.trainer.export_ply import (
+        read_inria_ply, num_sh_rest_coeffs, _rest_property_names,
+    )
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmpdir = Path(tempfile.mkdtemp(prefix="merge_stream_", dir=out_path.parent))
+    buffers: list[Path] = []
+    counts: list[int] = []
+    degrees: list[int] = []
+    try:
+        # Pass 1: crop each block, buffer survivors to disk (one block in RAM).
+        for i, (ply_path, (tmin, tmax)) in enumerate(zip(block_plys, block_tight_bounds)):
+            ls = read_inria_ply(ply_path)
+            mask = _crop_mask(ls.means, tmin, tmax)
+            n = int(mask.sum())
+            buf = tmpdir / f"b{i:04d}.npz"
+            np.savez(
+                buf,
+                means=ls.means[mask], scales=ls.scales[mask], quats=ls.quats[mask],
+                opacities=ls.opacities[mask], sh_dc=ls.sh_dc[mask], sh_rest=ls.sh_rest[mask],
+            )
+            buffers.append(buf); counts.append(n); degrees.append(int(ls.sh_degree))
+            _log.debug("block %s: %d/%d within bounds", ply_path.name, n, ls.means.shape[0])
+            del ls
+
+        total = int(sum(counts))
+        max_deg = max(degrees) if degrees else 0
+        if total == 0:
+            raise RuntimeError("merge_block_plys_streaming: 0 splats survived cropping")
+        rest_names = _rest_property_names(max_deg)
+        k_rest = num_sh_rest_coeffs(max_deg)
+
+        # Property order MUST match export_ply.write_inria_ply exactly.
+        prop_names = (
+            ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2"]
+            + list(rest_names)
+            + ["opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
+        )
+        dtype = np.dtype([(nm, "<f4") for nm in prop_names])
+
+        header = (
+            "ply\n"
+            "format binary_little_endian 1.0\n"
+            f"element vertex {total}\n"
+            + "".join(f"property float {nm}\n" for nm in prop_names)
+            + "end_header\n"
+        ).encode("ascii")
+
+        # Pass 2: stream the header + each block's rows (one block in RAM).
+        with open(out_path, "wb") as f:
+            f.write(header)
+            for buf, deg in zip(buffers, degrees):
+                z = np.load(buf)
+                n = z["means"].shape[0]
+                if n == 0:
+                    continue
+                rows = np.zeros(n, dtype=dtype)
+                m = z["means"]; rows["x"], rows["y"], rows["z"] = m[:, 0], m[:, 1], m[:, 2]
+                dc = z["sh_dc"]
+                rows["f_dc_0"], rows["f_dc_1"], rows["f_dc_2"] = dc[:, 0], dc[:, 1], dc[:, 2]
+                if rest_names:
+                    sr = z["sh_rest"]  # (n, k_block, 3)
+                    if sr.shape[1] < k_rest:  # zero-pad lower-degree block
+                        pad = np.zeros((n, k_rest, 3), dtype=np.float32)
+                        pad[:, : sr.shape[1], :] = sr
+                        sr = pad
+                    rest_cm = np.transpose(sr, (0, 2, 1)).reshape(n, -1)  # channel-major
+                    for idx, nm in enumerate(rest_names):
+                        rows[nm] = rest_cm[:, idx]
+                rows["opacity"] = z["opacities"]
+                sc = z["scales"]; rows["scale_0"], rows["scale_1"], rows["scale_2"] = sc[:, 0], sc[:, 1], sc[:, 2]
+                q = z["quats"]
+                rows["rot_0"], rows["rot_1"], rows["rot_2"], rows["rot_3"] = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+                f.write(rows.tobytes())
+                del z, rows
+        _log.info("streaming-merged %d splats from %d blocks -> %s", total, len(buffers), out_path)
+        return total
+    finally:
+        import shutil as _sh
+        _sh.rmtree(tmpdir, ignore_errors=True)
+
+
 def merge_block_plys(
     block_plys: list[Path],
     block_tight_bounds: list[tuple[np.ndarray, np.ndarray]],  # list of (min3, max3)
@@ -311,25 +419,11 @@ def run_large_scene(
     if not block_plys:
         raise RuntimeError("All blocks failed — no Gaussians to merge")
 
-    _log.info("Merging %d block PLYs...", len(block_plys))
-    merged = merge_block_plys(block_plys, block_bounds)
-
     final_ply = outbox_dir / "scene.ply"
     outbox_dir.mkdir(parents=True, exist_ok=True)
-    from gs_pipeline.trainer.export_ply import write_inria_ply
-    write_inria_ply(
-        out_path=final_ply,
-        means=merged.means,
-        scales=merged.scales,
-        quats=merged.quats,
-        opacities=merged.opacities,
-        sh_dc=merged.sh_dc,
-        sh_rest=merged.sh_rest,
-    )
-    _log.info(
-        "Merged %d Gaussians from %d blocks → %s",
-        merged.means.shape[0], len(block_plys), final_ply,
-    )
+    _log.info("Streaming-merging %d block PLYs (RAM bounded to one block)...", len(block_plys))
+    n_merged = merge_block_plys_streaming(block_plys, block_bounds, final_ply)
+    _log.info("Merged %d Gaussians from %d blocks → %s", n_merged, len(block_plys), final_ply)
 
     # 5. Write report and return OutputsSnapshot.
     report = {
@@ -337,7 +431,7 @@ def run_large_scene(
         "mode": "large_scene_blocks",
         "n_blocks": len(blocks),
         "n_blocks_succeeded": len(block_plys),
-        "final_splat_count": int(merged.means.shape[0]),
+        "final_splat_count": int(n_merged),
     }
     report_path = work_dir / "report.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")

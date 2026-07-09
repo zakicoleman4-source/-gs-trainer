@@ -17,7 +17,57 @@ from gs_pipeline.trainer.export_ply import (
     read_inria_ply,
     write_inria_ply,
 )
-from gs_pipeline.trainer.large_scene import merge_block_plys, _completed_block_ply
+from gs_pipeline.trainer.large_scene import (
+    merge_block_plys, merge_block_plys_streaming, _completed_block_ply,
+)
+
+
+def test_streaming_merge_matches_in_ram_merge(tmp_path: Path):
+    """merge_block_plys_streaming must produce the same scene.ply as the in-RAM
+    merge (same splats within bounds) while never holding all blocks in memory."""
+    rng = np.random.default_rng(0)
+    N = 120
+    all_means = rng.uniform(0.0, 1.0, (N, 3)).astype(np.float32)
+    b1 = (np.array([0, 0, 0], np.float32), np.array([0.5, 1, 1], np.float32))
+    b2 = (np.array([0.5, 0, 0], np.float32), np.array([1, 1, 1], np.float32))
+    ply1 = tmp_path / "b1.ply"; ply2 = tmp_path / "b2.ply"
+    write_inria_ply(out_path=ply1, **_make_synthetic_splats(N, all_means, seed=1))
+    write_inria_ply(out_path=ply2, **_make_synthetic_splats(N, all_means, seed=2))
+
+    in_ram = merge_block_plys([ply1, ply2], [b1, b2])
+    out = tmp_path / "scene.ply"
+    n = merge_block_plys_streaming([ply1, ply2], [b1, b2], out)
+
+    assert out.is_file()
+    assert n == in_ram.means.shape[0]
+    streamed = read_inria_ply(str(out))
+    assert streamed.means.shape[0] == in_ram.means.shape[0]
+    assert np.allclose(np.sort(streamed.means, axis=0),
+                       np.sort(in_ram.means, axis=0), atol=1e-5)
+    in1 = np.all((streamed.means >= b1[0]) & (streamed.means <= b1[1]), axis=1)
+    in2 = np.all((streamed.means >= b2[0]) & (streamed.means <= b2[1]), axis=1)
+    assert (in1 | in2).all()
+
+
+def test_streaming_merge_scales_to_many_blocks(tmp_path: Path):
+    """Many small blocks stream into one PLY (the RAM-wall scenario, in miniature)."""
+    rng = np.random.default_rng(3)
+    plys, bounds = [], []
+    for i in range(12):
+        lo = i / 12.0
+        pts = np.column_stack([
+            rng.uniform(lo, lo + 1 / 12.0, 40),
+            rng.uniform(0, 1, 40), rng.uniform(0, 1, 40),
+        ]).astype(np.float32)
+        p = tmp_path / f"blk{i}.ply"
+        write_inria_ply(out_path=p, **_make_synthetic_splats(40, pts, seed=i))
+        plys.append(p)
+        bounds.append((np.array([lo, 0, 0], np.float32),
+                       np.array([lo + 1 / 12.0, 1, 1], np.float32)))
+    out = tmp_path / "city.ply"
+    n = merge_block_plys_streaming(plys, bounds, out)
+    assert n > 0 and read_inria_ply(str(out)).means.shape[0] == n
+    assert not any(d.name.startswith("merge_stream_") for d in tmp_path.iterdir())
 
 
 def test_completed_block_ply_detects_resume(tmp_path: Path):
