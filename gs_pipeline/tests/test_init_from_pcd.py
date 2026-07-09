@@ -155,8 +155,10 @@ def test_aabb_and_extent_match_input(tmp_path: Path):
 def test_default_voxel_size_scales_with_scene_extent(tmp_path: Path):
     bundle = build_bundle(tmp_path / "b", n_points=3000)
     cloud = load_and_downsample(bundle.root / "dense.ply")
-    # voxel_size_factor default is 1024 -> scene_extent / 1024.
-    assert cloud.voxel_size == pytest.approx(cloud.scene_extent / 1024.0, rel=0.01)
+    # voxel_size_factor default is 1024 -> robust_scene_extent / 1024
+    # (== scene_extent here: the cube cloud has no outliers).
+    assert cloud.voxel_size == pytest.approx(cloud.robust_scene_extent / 1024.0, rel=0.01)
+    assert cloud.robust_scene_extent == pytest.approx(cloud.scene_extent, rel=0.02)
 
 
 def test_large_cloud_handled_under_cap(tmp_path: Path):
@@ -169,3 +171,181 @@ def test_large_cloud_handled_under_cap(tmp_path: Path):
     assert cloud.n_loaded == 200_000
     assert cloud.xyz.shape[0] <= DEFAULT_TARGET_MAX_POINTS
     assert cloud.xyz.shape[0] > 0
+
+
+# ---------------------------------------------------------------------------
+# Adaptive voxel refinement (fills the budget instead of undershooting)
+# ---------------------------------------------------------------------------
+
+def test_downsample_fills_budget_not_just_caps(tmp_path: Path):
+    """Adaptive refinement lands the count near the target, not far below."""
+    rng = np.random.default_rng(0)
+    xyz = rng.uniform(-1.0, 1.0, size=(50_000, 3)).astype(np.float32)
+    rgb = rng.uniform(0, 255, size=(50_000, 3)).astype(np.uint8)
+    ply = _write_ply(tmp_path / "p.ply", xyz, rgb)
+    target = 2000
+    cloud = load_and_downsample(ply, target_max_points=target)
+    assert cloud.xyz.shape[0] <= target
+    # Old doubling behavior could return ~target/8; refinement must fill
+    # at least half the budget for a smooth uniform cloud.
+    assert cloud.xyz.shape[0] >= target // 2
+
+
+def test_fixed_voxel_size_skips_refinement(tmp_path: Path):
+    """Pinned voxel size stays pinned (test hook must remain deterministic)."""
+    rng = np.random.default_rng(1)
+    xyz = rng.uniform(-1.0, 1.0, size=(5000, 3)).astype(np.float32)
+    ply = _write_ply(tmp_path / "p.ply", xyz)
+    cloud = load_and_downsample(ply, target_max_points=100_000, fixed_voxel_size=0.25)
+    assert cloud.voxel_size == 0.25
+
+
+# ---------------------------------------------------------------------------
+# Robust extent + outlier trim
+# ---------------------------------------------------------------------------
+
+def _cube_with_outliers(rng, n_cube=20_000, n_out=5, out_dist=100.0):
+    cube = rng.uniform(-0.5, 0.5, size=(n_cube, 3)).astype(np.float32)
+    outliers = rng.uniform(out_dist - 1.0, out_dist, size=(n_out, 3)).astype(np.float32)
+    xyz = np.concatenate([cube, outliers], axis=0)
+    rgb = rng.uniform(0, 255, size=(xyz.shape[0], 3)).astype(np.uint8)
+    return xyz, rgb
+
+
+def test_robust_extent_resists_outliers(tmp_path: Path):
+    rng = np.random.default_rng(3)
+    xyz, rgb = _cube_with_outliers(rng)
+    ply = _write_ply(tmp_path / "p.ply", xyz, rgb)
+    cloud = load_and_downsample(ply, target_max_points=50_000)
+    # Raw extent is inflated by the 5 far points (~170 units); kept as-is.
+    assert cloud.scene_extent > 100.0
+    # Robust extent sees only the cube (diag ~ sqrt(3)).
+    assert cloud.robust_scene_extent == pytest.approx(np.sqrt(3.0), rel=0.10)
+    assert cloud.effective_extent() == cloud.robust_scene_extent
+    # A "far outliers" warning is surfaced for the UI.
+    assert any("outlier" in w.lower() or "robust" in w.lower() for w in cloud.warnings)
+
+
+def test_outlier_trim_removes_far_points(tmp_path: Path):
+    rng = np.random.default_rng(4)
+    xyz, rgb = _cube_with_outliers(rng)
+    ply = _write_ply(tmp_path / "p.ply", xyz, rgb)
+    cloud = load_and_downsample(ply, target_max_points=50_000)
+    assert cloud.n_trimmed == 5
+    # No output point anywhere near the outlier cluster.
+    assert float(np.abs(cloud.xyz).max()) < 2.0
+    # Raw AABB still reflects the pre-trim cloud (true extent stays reachable).
+    assert float(cloud.aabb_max.max()) > 90.0
+
+
+def test_outlier_trim_can_be_disabled(tmp_path: Path):
+    rng = np.random.default_rng(5)
+    xyz, rgb = _cube_with_outliers(rng)
+    ply = _write_ply(tmp_path / "p.ply", xyz, rgb)
+    cloud = load_and_downsample(ply, target_max_points=50_000, outlier_trim=False)
+    assert cloud.n_trimmed == 0
+    # Outliers survive the voxel downsample (each sits alone in its voxel).
+    assert float(cloud.xyz.max()) > 90.0
+
+
+def test_trim_is_noop_on_clean_cloud(tmp_path: Path):
+    rng = np.random.default_rng(6)
+    xyz = rng.uniform(-1.0, 1.0, size=(10_000, 3)).astype(np.float32)
+    rgb = rng.uniform(0, 255, size=(10_000, 3)).astype(np.uint8)
+    ply = _write_ply(tmp_path / "p.ply", xyz, rgb)
+    cloud = load_and_downsample(ply, target_max_points=50_000)
+    assert cloud.n_trimmed == 0
+    assert cloud.robust_scene_extent <= cloud.scene_extent + 1e-6
+
+
+def test_robust_extent_falls_back_when_percentiles_collapse(tmp_path: Path):
+    """>99.9% coincident points => percentile band collapses => raw fallback."""
+    xyz = np.zeros((10_000, 3), dtype=np.float32)
+    xyz[-3:] = np.array([[1.0, 1.0, 1.0], [2.0, 2.0, 2.0], [3.0, 3.0, 3.0]])
+    rgb = np.full((10_000, 3), 128, dtype=np.uint8)
+    ply = _write_ply(tmp_path / "p.ply", xyz, rgb)
+    cloud = load_and_downsample(ply, target_max_points=50_000)
+    # Raw extent is non-degenerate; robust falls back to it instead of 0.
+    assert cloud.robust_scene_extent == pytest.approx(cloud.scene_extent)
+    assert cloud.effective_extent() == pytest.approx(cloud.scene_extent)
+    # Fallback must not trim (bounds are the raw AABB): spread points survive.
+    assert cloud.n_trimmed == 0
+
+
+# ---------------------------------------------------------------------------
+# Color diagnostics
+# ---------------------------------------------------------------------------
+
+def test_colorless_cloud_flagged_and_warned(tmp_path: Path, caplog):
+    rng = np.random.default_rng(7)
+    xyz = rng.uniform(-1.0, 1.0, size=(500, 3)).astype(np.float32)
+    ply = _write_ply(tmp_path / "p.ply", xyz, rgb=None)
+    with caplog.at_level("WARNING", logger="gs_pipeline.trainer.init_from_pcd"):
+        cloud = load_and_downsample(ply, target_max_points=10_000)
+    assert cloud.has_color is False
+    assert any("Save point colors" in w for w in cloud.warnings)
+    assert any("no color" in rec.message for rec in caplog.records)
+
+
+def test_near_constant_color_warned(tmp_path: Path, caplog):
+    rng = np.random.default_rng(8)
+    xyz = rng.uniform(-1.0, 1.0, size=(500, 3)).astype(np.float32)
+    rgb = np.full((500, 3), 200, dtype=np.uint8)  # constant color
+    ply = _write_ply(tmp_path / "p.ply", xyz, rgb)
+    with caplog.at_level("WARNING", logger="gs_pipeline.trainer.init_from_pcd"):
+        cloud = load_and_downsample(ply, target_max_points=10_000)
+    assert cloud.has_color is True
+    assert any("near-constant" in w for w in cloud.warnings)
+
+
+def test_varied_color_no_warning(tmp_path: Path):
+    rng = np.random.default_rng(9)
+    xyz = rng.uniform(-1.0, 1.0, size=(500, 3)).astype(np.float32)
+    rgb = rng.uniform(0, 255, size=(500, 3)).astype(np.uint8)
+    ply = _write_ply(tmp_path / "p.ply", xyz, rgb)
+    cloud = load_and_downsample(ply, target_max_points=10_000)
+    assert cloud.has_color is True
+    assert cloud.warnings == []
+
+
+# ---------------------------------------------------------------------------
+# Dirty-export robustness
+# ---------------------------------------------------------------------------
+
+def test_nan_vertices_dropped(tmp_path: Path):
+    rng = np.random.default_rng(10)
+    xyz = rng.uniform(-1.0, 1.0, size=(1000, 3)).astype(np.float32)
+    xyz[0, 0] = np.nan
+    xyz[1, 2] = np.inf
+    rgb = rng.uniform(0, 255, size=(1000, 3)).astype(np.uint8)
+    ply = _write_ply(tmp_path / "p.ply", xyz, rgb, color_dtype="u1")
+    cloud = load_and_downsample(ply, target_max_points=10_000)
+    assert cloud.n_loaded == 998
+    assert np.isfinite(cloud.xyz).all()
+    assert np.isfinite(cloud.scene_extent)
+
+
+def test_all_nan_cloud_raises(tmp_path: Path):
+    xyz = np.full((10, 3), np.nan, dtype=np.float32)
+    ply = _write_ply(tmp_path / "p.ply", xyz)
+    with pytest.raises(ValueError):
+        load_and_downsample(ply)
+
+
+def test_backcompat_initcloud_defaults():
+    """Externally constructed InitCloud (large_scene.subset_cloud pattern)
+    must still work without the new fields."""
+    cloud = InitCloud(
+        xyz=np.zeros((1, 3), dtype=np.float32),
+        rgb=np.full((1, 3), 0.5, dtype=np.float32),
+        scene_extent=2.0,
+        n_loaded=1,
+        voxel_size=0.1,
+        aabb_min=np.zeros(3, dtype=np.float32),
+        aabb_max=np.ones(3, dtype=np.float32),
+    )
+    # Robust extent unset -> effective_extent falls back to scene_extent.
+    assert cloud.effective_extent() == 2.0
+    assert cloud.n_trimmed == 0
+    assert cloud.has_color is True
+    assert cloud.warnings == []
