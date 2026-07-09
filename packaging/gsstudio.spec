@@ -7,7 +7,14 @@
 # that PyInstaller won't find by static analysis, so collect_all() grabs their
 # binaries/datas/hiddenimports wholesale. The torch CUDA runtime DLLs it vendors
 # are bundled too — nothing to install on the client.
-from PyInstaller.utils.hooks import collect_all
+import os
+import sys
+
+from PyInstaller.utils.hooks import collect_all, collect_submodules
+
+# Ensure gs_pipeline is importable while this spec executes so collect_all /
+# collect_submodules can walk it even without an editable install.
+sys.path.insert(0, os.path.abspath(os.path.join(SPECPATH, "..")))
 
 datas, binaries, hiddenimports = [], [], []
 for pkg in ("streamlit", "gsplat", "torch", "gs_pipeline", "plyfile", "scipy"):
@@ -15,6 +22,10 @@ for pkg in ("streamlit", "gsplat", "torch", "gs_pipeline", "plyfile", "scipy"):
     datas += d
     binaries += b
     hiddenimports += h
+
+# Force EVERY gs_pipeline submodule into the bundle — collect_all alone missed
+# gs_pipeline.trainer.pipeline in the frozen exe (ModuleNotFoundError at runtime).
+hiddenimports += collect_submodules("gs_pipeline")
 
 # Explicit app/config/timeline assets (belt-and-suspenders over collect_all).
 datas += [

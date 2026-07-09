@@ -121,6 +121,10 @@ jobs:
           python -m pip install wheel/*.whl
           python -m pip install -r gs_pipeline/requirements-cpu.txt
           python -m pip install pyinstaller
+          # Editable-install so gs_pipeline is a real importable package — else
+          # PyInstaller's collect_all can't find its submodules and the frozen
+          # exe fails with ModuleNotFoundError: gs_pipeline.trainer.pipeline.
+          python -m pip install -e .
       - name: Freeze the app
         run: pyinstaller packaging/gsstudio.spec --noconfirm
       - name: Sanity — frozen exe imports torch/gsplat/streamlit
