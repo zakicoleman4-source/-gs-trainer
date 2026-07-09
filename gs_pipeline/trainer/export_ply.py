@@ -141,9 +141,18 @@ class LoadedSplat:
 
 
 def read_inria_ply(path: Path) -> LoadedSplat:
-    """Inverse of ``write_inria_ply``. Mainly for tests / sanity checks."""
+    """Inverse of ``write_inria_ply``. Mainly for tests / sanity checks.
+
+    ``mmap=False`` is required: plyfile memory-maps binary vertex data by
+    default, and same-dtype field accesses below (e.g. ``opacity`` -> f4)
+    return zero-copy *views* into that map. The returned LoadedSplat would
+    then keep the file mapped for its whole lifetime, and the trainer's
+    post-training filter overwrites the very same ``scene.ply`` it just
+    loaded — on Windows, opening a still-mapped file for truncating write
+    fails with ``OSError: [Errno 22] Invalid argument`` (Linux allows it).
+    """
     path = Path(path)
-    data = PlyData.read(str(path))
+    data = PlyData.read(str(path), mmap=False)
     if "vertex" not in [el.name for el in data.elements]:
         raise ValueError(f"{path}: no 'vertex' element")
     v = data["vertex"]

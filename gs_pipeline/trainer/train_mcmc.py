@@ -410,6 +410,124 @@ def detect_camera_axis_flip(
 # Main entry point (GPU-only; gated by torch import)
 # ---------------------------------------------------------------------------
 
+def _make_safe_mcmc_strategy(
+    *,
+    cap_max: int,
+    noise_lr: float,
+    refine_start_iter: int,
+    refine_stop_iter: int,
+    refine_every: int,
+    min_opacity: float,
+):
+    """Build a gsplat MCMCStrategy hardened against the opacity-extinction spiral.
+
+    Root cause this guards against (observed on real data, e.g. low-res thermal
+    bundles): at each refine step, gsplat's MCMC ``relocate`` teleports every
+    "dead" splat (``sigmoid(opacity) <= min_opacity``) onto alive splats sampled
+    by opacity, and ``compute_relocation`` *divides* the source splat's opacity
+    among the clones. ``_add_new_gs`` then grows the population by 5% the same
+    way. When many splats receive no rendering gradient between refines (small
+    images, aggressive growth toward ``cap_max``), the dead fraction rises each
+    round, relocation dilutes the survivors harder, and the population spirals
+    to extinction. At the final refine ``alive == 0`` and gsplat calls
+    ``torch.multinomial(probs, n)`` with an **empty** ``probs`` tensor, which
+    crashes CUDA-side with the opaque ``invalid configuration argument`` error
+    (zero-category kernel launch).
+
+    Guards applied (upstream gsplat 1.4.0 has none of them):
+
+    1. ``_relocate_gs`` is skipped when there are no alive splats (prevents the
+       empty-``probs`` CUDA crash) or when opacities are non-finite.
+    2. The number of dead splats relocated per refine is capped at 5% of the
+       alive population (lowest-opacity dead first) — the same cadence as
+       gsplat's 5% ``_add_new_gs`` growth. Relocation *divides* each sampled
+       source's opacity among its clones, so relocating ``n_alive`` dead per
+       refine (the unguarded worst case) halves every alive splat's opacity
+       every ``refine_every`` steps — far faster than 100 optimizer steps can
+       recover, hence the spiral. Capping at 5% bounds the per-refine opacity
+       dilution to a level rendering gradients can actually replenish;
+       remaining dead splats are recycled on later refines.
+    3. ``_add_new_gs`` growth is paused while more than 25% of the population
+       is dead — growing into a dying population only starves gradients more.
+    """
+    import torch
+    from gsplat.strategy import MCMCStrategy
+    from gsplat.strategy.ops import relocate as _gs_relocate
+
+    class SafeMCMCStrategy(MCMCStrategy):
+        # Relocate at most this fraction of the alive population per refine.
+        MAX_RELOCATE_PER_ALIVE = 0.05
+        # Pause 5%-growth while the dead fraction exceeds this.
+        MAX_DEAD_FRACTION_FOR_GROWTH = 0.25
+
+        @torch.no_grad()
+        def _relocate_gs(self, params, optimizers, binoms) -> int:
+            opacities = torch.sigmoid(params["opacities"].flatten())
+            if not torch.isfinite(opacities).all():
+                _log.warning(
+                    "MCMC relocate skipped: non-finite opacities detected")
+                return 0
+            dead_mask = opacities <= self.min_opacity
+            n_dead = int(dead_mask.sum().item())
+            if n_dead == 0:
+                return 0
+            n_alive = int(opacities.numel()) - n_dead
+            if n_alive == 0:
+                # Without this guard gsplat calls torch.multinomial on an
+                # empty tensor -> "CUDA error: invalid configuration argument".
+                _log.warning(
+                    "MCMC relocate skipped: all %d splats are below "
+                    "min_opacity=%g (nothing alive to relocate onto)",
+                    n_dead, self.min_opacity,
+                )
+                return 0
+            cap = max(1, int(self.MAX_RELOCATE_PER_ALIVE * n_alive))
+            if n_dead > cap:
+                dead_idx = dead_mask.nonzero(as_tuple=True)[0]
+                sel = torch.topk(
+                    opacities[dead_idx], k=cap, largest=False).indices
+                dead_mask = torch.zeros_like(dead_mask)
+                dead_mask[dead_idx[sel]] = True
+                _log.info(
+                    "MCMC relocate capped: %d dead, %d alive; relocating "
+                    "only the %d lowest-opacity dead splats this refine",
+                    n_dead, n_alive, cap,
+                )
+                n_dead = cap
+            _gs_relocate(
+                params=params,
+                optimizers=optimizers,
+                state={},
+                mask=dead_mask,
+                binoms=binoms,
+                min_opacity=self.min_opacity,
+            )
+            return n_dead
+
+        @torch.no_grad()
+        def _add_new_gs(self, params, optimizers, binoms) -> int:
+            opacities = torch.sigmoid(params["opacities"].flatten())
+            dead_frac = float(
+                (opacities <= self.min_opacity).float().mean().item())
+            if dead_frac > self.MAX_DEAD_FRACTION_FOR_GROWTH:
+                _log.info(
+                    "MCMC growth paused: %.1f%% of splats are dead "
+                    "(> %.0f%%)", 100.0 * dead_frac,
+                    100.0 * self.MAX_DEAD_FRACTION_FOR_GROWTH,
+                )
+                return 0
+            return super()._add_new_gs(params, optimizers, binoms)
+
+    return SafeMCMCStrategy(
+        cap_max=cap_max,
+        noise_lr=noise_lr,
+        refine_start_iter=refine_start_iter,
+        refine_stop_iter=refine_stop_iter,
+        refine_every=refine_every,
+        min_opacity=min_opacity,
+    )
+
+
 def train(
     *,
     scene: ParsedScene,
@@ -438,7 +556,6 @@ def train(
     import torch
     import torch.nn.functional as F
     from gsplat import rasterization
-    from gsplat.strategy import MCMCStrategy
 
     set_memory_fraction(fraction=config.memory_fraction, device=0)
     device = torch.device("cuda:0")
@@ -489,7 +606,7 @@ def train(
         log_exposure = None
         app_optimizer = None
 
-    strategy = MCMCStrategy(
+    strategy = _make_safe_mcmc_strategy(
         cap_max=int(budget.target_splats),
         noise_lr=config.noise_lr,
         refine_start_iter=config.refine_start_iter,
